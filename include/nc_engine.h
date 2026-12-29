@@ -6,12 +6,14 @@
 #include <cuda_runtime.h>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
 #include "nc_config.h"
 #include "nc_kernels.cuh"
+#include "nc_nvme_prefix.h"
 #include "nc_think_budget.h"
 #include "nc_tool_choice.h"
 #include "nc_tp.h"
@@ -440,7 +442,45 @@ private:
     void publish_global_prefix(int slot_idx, const std::vector<int>& toks,
                                const std::vector<ImageSpanKey>& img_spans,
                                const __nv_bfloat16* d_last_hidden, bool mtp_valid,
-                               bool will_continue_writing, uint64_t lru_seq, cudaStream_t stream);
+                               bool will_continue_writing, uint64_t lru_seq, cudaStream_t stream,
+                               bool allow_nvme = true);
+
+    // Optional rank-local NVMe prefix cache. All hooks are inert when nvme_cache_ is null.
+    void init_nvme_prefix_cache();
+    bool nvme_check_prefix(const std::vector<int>& toks,
+                           const std::vector<ImageSpanKey>& img_spans,
+                           nvme_prefix::LookupResult& hit);
+    bool nvme_load_prefix(int slot_idx, int& target_idx,
+                          const nvme_prefix::LookupResult& hit,
+                          const std::vector<int>& toks,
+                          const std::vector<ImageSpanKey>& img_spans,
+                          uint64_t lru_seq);
+    void nvme_save_global_prefix(int slot_idx, int target_idx,
+                                 const __nv_bfloat16* d_last_hidden,
+                                 cudaStream_t stream);
+    bool nvme_load_stream_chunk(int slot_idx, int target_idx,
+                                const nvme_prefix::Metadata& meta,
+                                uint64_t offset, const void* host_src, size_t bytes);
+    bool nvme_save_stream_chunk(int target_idx,
+                                const nvme_prefix::Metadata& meta,
+                                uint64_t offset, void* host_dst, size_t bytes,
+                                const uint8_t* canonical_hidden);
+    void nvme_rollback_load(int slot_idx, int target_idx);
+    bool nvme_broadcast_and_collect(TpCmdHeader hdr,
+                                    const std::vector<uint8_t>& payload,
+                                    const nvme_prefix::Metadata& key);
+    bool nvme_broadcast_send(TpCmdHeader& hdr,
+                             const std::vector<uint8_t>& payload,
+                             std::vector<int>& sent);
+    bool nvme_collect_acks(const TpCmdHeader& hdr,
+                           const nvme_prefix::Metadata& key,
+                           const std::vector<int>& sent);
+    void nvme_send_ack(const TpCmdHeader& hdr, bool success,
+                       const nvme_prefix::Metadata& meta);
+    void nvme_worker_check(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);
+    void nvme_worker_load(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);
+    void nvme_worker_save(const TpCmdHeader& hdr, const std::vector<uint8_t>& payload);
+
     bool encode_vision_image(const ImageInput& img, __nv_bfloat16* d_dst, cudaStream_t stream);
 
     DeviceProfile device_;
@@ -455,6 +495,9 @@ private:
     std::vector<PrefixCheckpoint> global_prefixes_;
     std::vector<int> prefix_pin_counts_;
     std::vector<int> slot_pinned_prefix_;
+    nvme_prefix::Config nvme_config_{};
+    std::unique_ptr<nvme_prefix::Cache> nvme_cache_;
+    uint32_t nvme_transaction_ = 1;
     bool mtp_cache_only_graph_enabled_ = true;
     bool tp4_trunk_graph_enabled_      = false;
     bool tp4_mtp_graph_enabled_        = false;

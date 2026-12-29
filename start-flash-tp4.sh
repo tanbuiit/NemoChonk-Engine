@@ -607,6 +607,11 @@ done
 
 tp4_rank_env 0
 r0_user="${RANK0_USER:-$(id -u):$(id -g)}"
+R0_NVME_ARGS=()
+if [[ -n "${NC_NVME_PREFIX_DIR:-}" ]]; then
+  mkdir -p "${NC_NVME_PREFIX_DIR}"
+  R0_NVME_ARGS+=(-v "${NC_NVME_PREFIX_DIR}:${NC_NVME_PREFIX_DIR}:rw")
+fi
 log "Launching rank 0 on $(hostname) (local ${MODEL_DIR} -> ${MODEL_MOUNT}, socket ${SOCK_PATH})..."
 if ! docker run -d --name "${CONTAINER_NAME}" --init --restart=no \
     --pid=host --user "${r0_user}" \
@@ -615,6 +620,7 @@ if ! docker run -d --name "${CONTAINER_NAME}" --init --restart=no \
     -v "${MODEL_DIR}:${MODEL_MOUNT}:ro" \
     -v "$(dirname "${ENGINE_BIN}"):/opt/nemochonk/bin:ro" \
     -v "${RUN_DIR}:${RUN_DIR}" \
+    "${R0_NVME_ARGS[@]}" \
     ${RANK0_EXTRA_DOCKER_ARGS:-} \
     "${TP4_IMAGE}" \
     ${RANK0_WRAP:-} /opt/nemochonk/bin/nemochonk_engine --rank 0 "${COMMON_ENGINE_ARGS[@]}" --serve-socket "${SOCK_PATH}" >/dev/null; then

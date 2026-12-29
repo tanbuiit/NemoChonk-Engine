@@ -62,8 +62,9 @@ SHM_SO      := $(BUILD_DIR)/libnc_shm.so
 ENGINE_OBJ  := $(BUILD_DIR)/engine.o
 MAIN_OBJ    := $(BUILD_DIR)/main.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
+NVME_PREFIX_OBJ := $(BUILD_DIR)/nvme_prefix.o
 
-HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay
+HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay $(BUILD_DIR)/test_nvme_prefix
 PY_TESTS    := tests/test_build_pca_head_fq6.py
 
 ALL_BINS := $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)
@@ -100,13 +101,19 @@ $(MAIN_OBJ): src/main.cpp | $(BUILD_DIR)
 $(TEST_OBJ): tests/test_kernels.cu | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -MF $(@:.o=.d) -c $< -o $@
 
-$(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(MAIN_OBJ)
+$(NVME_PREFIX_OBJ): src/nvme_prefix.cpp include/nc_nvme_prefix.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude -MMD -MP -MF $(@:.o=.d) -c $< -o $@
+
+$(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(MAIN_OBJ) $(NVME_PREFIX_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(TEST_OBJ)
+$(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(TEST_OBJ) $(NVME_PREFIX_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
-$(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/test_nvme_prefix: tests/test_nvme_prefix.cpp src/nvme_prefix.cpp include/nc_nvme_prefix.h | $(BUILD_DIR)
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Wno-unused-parameter -pthread -Iinclude -MMD -MP -MT $@ -MF $@.d tests/test_nvme_prefix.cpp src/nvme_prefix.cpp -o $@
+
+$(filter-out $(BUILD_DIR)/test_nvme_prefix,$(HOST_TESTS)): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MT $@ -MF $@.d $< -o $@
 
 test-host: $(HOST_TESTS)

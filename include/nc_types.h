@@ -279,6 +279,7 @@ struct PrefixCheckpoint {
     int len                         = 0;
     bool mtp_valid                  = false;
     uint32_t numeric_mode_tag       = 0; // Round 3: isolates Track A vs Track B (MX8/QMMA) prefix caches!
+    uint32_t export_pin             = 0; // NVMe export/load in flight; pinned entries cannot be evicted.
     uint64_t lru_seq                = 0; // Round 7: global LRU timestamp for cross-slot prefix pool
     std::vector<int> tokens;
     std::vector<ImageSpanKey> image_spans;

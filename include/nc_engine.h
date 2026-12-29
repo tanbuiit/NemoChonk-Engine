@@ -375,9 +375,11 @@ private:
                                 const SmqaLaneBatch* d_smqa_batch,
                                 const DsaSharedPlan* d_dsa_plan = nullptr);
     void emit_trunk_dev_kernels_flash_tp(int num_lanes, int max_rows, int total_rows, bool long_ctx,
-                                         const SmqaLaneBatch* d_smqa_batch);
+                                         const SmqaLaneBatch* d_smqa_batch,
+                                         const DsaSharedPlan8* d_dsa_plan8 = nullptr);
     void emit_mtp_dev_kernels_flash_tp(int B_d, bool long_ctx, const SmqaLaneBatch* d_smqa_batch,
-                                       bool use_pca = false);
+                                       bool use_pca = false,
+                                       const DsaSharedPlan8* d_dsa_plan8 = nullptr);
     bool run_mtp_step_flash_graph(
         int B_d, int draft_depth, bool use_draft, bool all_greedy, bool long_ctx,
         bool skip_bcast_h, bool skip_bcast_tok, int active_props, int max_local_k,
@@ -420,6 +422,8 @@ private:
     void instantiate_fitq2_tp4_trunk_graph(cudaGraph_t graph, int total_rows, cudaGraphExec_t* out_exec);
     void build_dsa_shared_plan(const SmqaLaneBatch& sb, const int* lane_slot_ids,
                                int topk, DsaSharedPlan& out) const;
+    void upload_dsa_shared_plan8_slot(int slot, const SmqaLaneBatch& sb, const int* lane_slot_ids,
+                                      int topk, cudaStream_t stream);
 
     void commit_gdp_spec_snapshot(int accepted_idx, int slot_idx, bool broadcast = true);
     void flush_gdp_pending(int slot_idx);
@@ -516,6 +520,8 @@ private:
     // Round 24 Bet 1: Dedicated decode Split-AR#1 events (safe across CUDA graphs & eager)
     cudaEvent_t dec_unpack_ev_        = nullptr;
     cudaEvent_t dec_mix_ar_ev_        = nullptr;
+    cudaEvent_t plan8_done_ev_[DSA_PLAN8_SLOTS] = {};
+    bool plan8_ev_recorded_[DSA_PLAN8_SLOTS] = {};
     cublasLtHandle_t lt_handle_    = nullptr;
 
     // Round 3 Prefill Dense controls (Track A shadow default ON; Track B MX8 default OFF!)

@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+#include "nc_dsa_shared.h"
 #include "nc_types.h"
 
 namespace nc {
@@ -950,6 +951,11 @@ struct DsaSharedPlan {
     DsaSharedSpan spans[MAX_SPANS];
 };
 
+static_assert(sizeof(DsaSharedPlan8) <= sizeof(DsaSharedPlan),
+              "DsaSharedPlan8 must fit in the existing plan allocation");
+static_assert(alignof(DsaSharedPlan8) <= alignof(DsaSharedPlan),
+              "DsaSharedPlan8 must fit the existing plan alignment");
+
 void launch_dsa_indexer_score_topk_lanes_dev(
     const uint8_t* q_fp8,
     const float* weights,
@@ -962,7 +968,8 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     cudaStream_t stream,
     int total_rows = 0,
     const DsaSharedPlan* d_shared_plan = nullptr,
-    int dsa_n_heads = 4);
+    int dsa_n_heads = 4,
+    const DsaSharedPlan8* d_shared_plan8 = nullptr);
 
 void launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
     const __nv_bfloat16* kv_buf,

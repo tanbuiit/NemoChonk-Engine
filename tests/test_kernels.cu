@@ -13614,6 +13614,846 @@ static void test_fitq2_round27_kernels(cudaStream_t stream) {
                static_cast<double>(total_bit_diffs), "bit_diffs");
 }
 
+// ============================================================================
+// Hybrid M8/M16 FITQ2 MoE: metadata/index parity, fallbacks, graphs, cold L2
+// ============================================================================
+constexpr int FITQ_MOE_TEST_MAX_CHUNKS = 8192;
+constexpr uint32_t FITQ_MOE_M8M16_REF_MAGIC = 0x4D385131u;
+constexpr uint32_t FITQ_MOE_M8M16_BENCH_MAGIC = 0x4D385132u;
+
+struct FitqM8M16RefHeader {
+    uint32_t magic;
+    int32_t kind;
+    int32_t T;
+    int32_t noatomic;
+    int32_t skip_bf16;
+    int32_t n;
+};
+
+struct FitqM8M16BenchHeader {
+    uint32_t magic;
+    int32_t T;
+    int32_t noatomic;
+    int32_t U;
+    int32_t Q;
+    float ms;
+};
+
+static uint32_t fitq_m8m16_float_bits(float v) {
+    uint32_t u;
+    std::memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static float fitq_m8m16_bf16_float(uint16_t v) {
+    __nv_bfloat16 b;
+    std::memcpy(&b, &v, sizeof(b));
+    return __bfloat162float(b);
+}
+
+// variant 0: exact 1/8/9/16 boundaries and mixed hot/cold experts
+// variant 1: Q=0; variant 2: maximum Q; variant 3: duplicates, OOR and cnt>16
+static void make_fitq_m8m16_routing(
+    int T, int E, int variant, uint32_t seed,
+    std::vector<int32_t>& ids, std::vector<float>& wts)
+{
+    ids.assign(static_cast<size_t>(T) * 10, -1);
+    wts.resize(ids.size());
+    std::vector<int> list;
+    auto remaining_sum = [&]() {
+        int sum = 0;
+        for (int c : list) sum += c;
+        return 10 * T - sum;
+    };
+    if (variant == 1) {
+        while (remaining_sum() > 0) {
+            const int c = std::min(8, std::min(T, remaining_sum()));
+            list.push_back(c);
+        }
+    } else if (variant == 2) {
+        const int q = (10 * T) / 9;
+        for (int i = 0; i < q; ++i) list.push_back(9);
+        const int tail = remaining_sum();
+        if (tail > 0) list.push_back(tail);
+    } else {
+        if (T >= 16) {
+            list.insert(list.end(), {16, 9, 8, 1});
+        } else if (T == 9) {
+            list.insert(list.end(), {9, 8, 1});
+        } else {
+            list.insert(list.end(), {8, 1});
+        }
+        while (remaining_sum() > 0) {
+            const int c = std::min(16, std::min(T, remaining_sum()));
+            list.push_back(c);
+        }
+    }
+    if (list.empty() || list.size() > static_cast<size_t>(E)) {
+        ids.clear();
+        wts.clear();
+        return;
+    }
+
+    std::vector<int> target(E, 0);
+    const int shift = static_cast<int>(seed % static_cast<uint32_t>(E));
+    for (size_t i = 0; i < list.size(); ++i) {
+        target[(static_cast<int>(i) * 7 + shift) % E] = list[i];
+    }
+    std::vector<int> order(E);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        if (target[a] != target[b]) return target[a] > target[b];
+        return (a + shift) % E < (b + shift) % E;
+    });
+
+    std::vector<int> degree(T, 0);
+    for (int e : order) {
+        const int c = target[e];
+        if (c <= 0) continue;
+        std::vector<int> tokens(T);
+        std::iota(tokens.begin(), tokens.end(), 0);
+        std::sort(tokens.begin(), tokens.end(), [&](int a, int b) {
+            if (degree[a] != degree[b]) return degree[a] < degree[b];
+            const int ra = (a * 13 + e * 7 + shift) % T;
+            const int rb = (b * 13 + e * 7 + shift) % T;
+            return ra != rb ? ra < rb : a < b;
+        });
+        if (c > T) {
+            ids.clear();
+            wts.clear();
+            return;
+        }
+        for (int j = 0; j < c; ++j) {
+            const int t = tokens[j];
+            if (degree[t] >= 10) {
+                ids.clear();
+                wts.clear();
+                return;
+            }
+            ids[static_cast<size_t>(t) * 10 + degree[t]] = e;
+            ++degree[t];
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        if (degree[t] != 10) {
+            ids.clear();
+            wts.clear();
+            return;
+        }
+        for (int k = 0; k < 10; ++k) {
+            for (int j = 0; j < k; ++j) {
+                if (ids[static_cast<size_t>(t) * 10 + k] == ids[static_cast<size_t>(t) * 10 + j]) {
+                    ids.clear();
+                    wts.clear();
+                    return;
+                }
+            }
+        }
+    }
+
+    if (variant == 3 && T == 16) {
+        for (int t = 0; t < 2; ++t) {
+            for (int k = 0; k < 10; ++k) ids[static_cast<size_t>(t) * 10 + k] = 0;
+        }
+        ids[2 * 10 + 8] = -1;
+        ids[2 * 10 + 9] = E;
+    }
+    for (size_t i = 0; i < ids.size(); ++i) {
+        wts[i] = 0.02f + 0.01f * static_cast<float>(i % 10) +
+                 0.0001f * static_cast<float>(seed % 17u);
+    }
+}
+
+struct FitqM8M16Fixture {
+    int E;
+    int H;
+    int L;
+    int T_MAX;
+    int SLOTS_MAX;
+    MoeRoutedWeights exp{};
+    FitqMoeTestWorkspace ws{};
+    std::vector<__nv_bfloat16> h_x;
+    __nv_bfloat16* dx = nullptr;
+    __nv_bfloat16* dinter = nullptr;
+    __nv_bfloat16* dout = nullptr;
+    float* dacc = nullptr;
+    float* dwts = nullptr;
+    float* dgw = nullptr;
+    int32_t* dids = nullptr;
+    int32_t* dgi = nullptr;
+
+    FitqM8M16Fixture(cudaStream_t stream, int h, int l, int t_max)
+        : E(32), H(h), L(l), T_MAX(t_max), SLOTS_MAX(t_max * 10)
+    {
+        exp.is_fitq2 = true;
+        exp.num_experts = E;
+        exp.hidden_dim = H;
+        exp.latent_dim = L;
+        const size_t w1_words = static_cast<size_t>(E) * (H / 16) * (L / 16) * 28;
+        const size_t w2_words = static_cast<size_t>(E) * (L / 16) * (H / 16) * 28;
+        NC_CUDA_CHECK(cudaMalloc(&exp.fitq_w1_streams, w1_words * sizeof(uint32_t)));
+        NC_CUDA_CHECK(cudaMalloc(&exp.fitq_w2_streams, w2_words * sizeof(uint32_t)));
+        NC_CUDA_CHECK(cudaMalloc(&exp.fitq_w1_srow, static_cast<size_t>(E) * H * sizeof(float)));
+        NC_CUDA_CHECK(cudaMalloc(&exp.fitq_w2_srow, static_cast<size_t>(E) * L * sizeof(float)));
+        NC_CUDA_CHECK(cudaMalloc(&exp.fitq_w1_sign_in, static_cast<size_t>(L / 32) * sizeof(uint32_t)));
+        NC_CUDA_CHECK(cudaMalloc(&exp.fitq_w1_sign_out, static_cast<size_t>(E) * (H / 32) * sizeof(uint32_t)));
+        NC_CUDA_CHECK(cudaMalloc(&exp.fitq_w2_sign_in, static_cast<size_t>(E) * (H / 32) * sizeof(uint32_t)));
+        NC_CUDA_CHECK(cudaMalloc(&exp.fitq_w2_sign_out, static_cast<size_t>(E) * (L / 32) * sizeof(uint32_t)));
+
+        std::mt19937 rng(0x4D383136u);
+        auto fill_u32 = [&](uint32_t* p, size_t n) {
+            std::vector<uint32_t> host(std::min<size_t>(n, 1ULL << 20));
+            for (size_t base = 0; base < n; base += host.size()) {
+                const size_t cn = std::min(host.size(), n - base);
+                for (size_t i = 0; i < cn; ++i) host[i] = rng();
+                NC_CUDA_CHECK(cudaMemcpy(p + base, host.data(), cn * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            }
+        };
+        auto fill_f32 = [&](float* p, size_t n) {
+            std::vector<float> host(n);
+            std::uniform_real_distribution<float> dist(0.002f, 0.01f);
+            for (float& v : host) v = dist(rng);
+            NC_CUDA_CHECK(cudaMemcpy(p, host.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+        };
+        fill_u32(exp.fitq_w1_streams, w1_words);
+        fill_u32(exp.fitq_w2_streams, w2_words);
+        fill_f32(exp.fitq_w1_srow, static_cast<size_t>(E) * H);
+        fill_f32(exp.fitq_w2_srow, static_cast<size_t>(E) * L);
+        fill_u32(exp.fitq_w1_sign_in, L / 32);
+        fill_u32(exp.fitq_w1_sign_out, static_cast<size_t>(E) * (H / 32));
+        fill_u32(exp.fitq_w2_sign_in, static_cast<size_t>(E) * (H / 32));
+        fill_u32(exp.fitq_w2_sign_out, static_cast<size_t>(E) * (L / 32));
+
+        h_x.resize(static_cast<size_t>(T_MAX) * L);
+        std::normal_distribution<float> nd(0.0f, 0.5f);
+        for (auto& v : h_x) v = __float2bfloat16(nd(rng));
+        NC_CUDA_CHECK(cudaMalloc(&dx, h_x.size() * sizeof(__nv_bfloat16)));
+        NC_CUDA_CHECK(cudaMalloc(&dids, static_cast<size_t>(SLOTS_MAX) * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMalloc(&dwts, static_cast<size_t>(SLOTS_MAX) * sizeof(float)));
+        NC_CUDA_CHECK(cudaMalloc(&dinter, static_cast<size_t>(SLOTS_MAX) * H * sizeof(__nv_bfloat16)));
+        NC_CUDA_CHECK(cudaMalloc(&dacc, static_cast<size_t>(T_MAX) * L * sizeof(float)));
+        NC_CUDA_CHECK(cudaMalloc(&dout, static_cast<size_t>(T_MAX) * L * sizeof(__nv_bfloat16)));
+        NC_CUDA_CHECK(cudaMalloc(&dgi, static_cast<size_t>(SLOTS_MAX) * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMalloc(&dgw, static_cast<size_t>(SLOTS_MAX) * sizeof(float)));
+        NC_CUDA_CHECK(cudaMemcpy(dx, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        get_fitq_moe_test_workspace(stream, &ws);
+    }
+
+    ~FitqM8M16Fixture() {
+        cudaFree(dx); cudaFree(dids); cudaFree(dwts); cudaFree(dinter);
+        cudaFree(dacc); cudaFree(dout); cudaFree(dgi); cudaFree(dgw);
+        cudaFree(exp.fitq_w1_streams); cudaFree(exp.fitq_w2_streams);
+        cudaFree(exp.fitq_w1_srow); cudaFree(exp.fitq_w2_srow);
+        cudaFree(exp.fitq_w1_sign_in); cudaFree(exp.fitq_w1_sign_out);
+        cudaFree(exp.fitq_w2_sign_in); cudaFree(exp.fitq_w2_sign_out);
+    }
+};
+
+static void poison_fitq_m8m16_fixture(FitqM8M16Fixture& f, cudaStream_t stream, int T, bool noatomic) {
+    const size_t slots = static_cast<size_t>(T) * 10;
+    const size_t n_out = static_cast<size_t>(T) * f.L;
+    NC_CUDA_CHECK(cudaMemsetAsync(f.dacc, 0xFF, n_out * sizeof(float), stream));
+    NC_CUDA_CHECK(cudaMemsetAsync(f.dout, 0xFF, n_out * sizeof(__nv_bfloat16), stream));
+    NC_CUDA_CHECK(cudaMemsetAsync(f.dinter, 0xFF, slots * f.H * sizeof(__nv_bfloat16), stream));
+    NC_CUDA_CHECK(cudaMemsetAsync(f.dgi, 0xA5, slots * sizeof(int32_t), stream));
+    NC_CUDA_CHECK(cudaMemsetAsync(f.dgw, 0xA5, slots * sizeof(float), stream));
+    NC_CUDA_CHECK(cudaMemsetAsync(f.ws.chunks8, 0xA5, FITQ_MOE_TEST_MAX_CHUNKS * sizeof(FitqMoeTestChunkMeta), stream));
+    NC_CUDA_CHECK(cudaMemsetAsync(f.ws.chunks16, 0xA5, FITQ_MOE_TEST_MAX_CHUNKS * sizeof(FitqMoeTestChunkMeta), stream));
+    NC_CUDA_CHECK(cudaMemsetAsync(f.ws.num_chunks8, 0xA5, sizeof(int32_t), stream));
+    NC_CUDA_CHECK(cudaMemsetAsync(f.ws.num_chunks16, 0xA5, sizeof(int32_t), stream));
+    NC_CUDA_CHECK(cudaMemsetAsync(f.ws.a8_q, 0xA5, n_out, stream));
+    NC_CUDA_CHECK(cudaMemsetAsync(f.ws.a8_scale, 0xFF, static_cast<size_t>(T) * (f.L / 128) * sizeof(float), stream));
+    NC_CUDA_CHECK(cudaMemsetAsync(f.ws.inter_scale, 0xFF, slots * (f.H / 128) * sizeof(float), stream));
+    if (noatomic && T <= 16) {
+        NC_CUDA_CHECK(cudaMemsetAsync(f.ws.slot_partial, 0xFF, 1ULL << 20, stream));
+        NC_CUDA_CHECK(cudaMemsetAsync(f.ws.tok_to_slot, 0xFF, slots * sizeof(int32_t), stream));
+    }
+}
+
+static void launch_fitq_m8m16_case(
+    FitqM8M16Fixture& f, cudaStream_t stream, int T, bool noatomic, bool skip_bf16)
+{
+    set_fitq_moe_w2_noatomic_override(noatomic ? 1 : 0);
+    launch_moe_fitq2_latent(
+        f.dx, f.dids, f.dwts, f.exp, f.dinter, f.dacc, f.dout, T, 4.0f, stream,
+        nullptr, nullptr, f.dgi, f.dgw, skip_bf16, nullptr);
+}
+
+struct FitqM8M16CaseResult {
+    std::vector<float> out;
+    std::vector<uint16_t> bout;
+    bool ok = true;
+    int U = 0;
+    int Q = 0;
+    int legacy_chunks = 0;
+    int num8 = -1;
+    int num16 = -1;
+};
+
+static void validate_fitq_m8m16_case(
+    FitqM8M16Fixture& f, cudaStream_t stream, int T,
+    const std::vector<int32_t>& ids, const std::vector<float>& wts,
+    bool noatomic, bool hybrid_enabled, bool check_savings,
+    FitqM8M16CaseResult& result)
+{
+    const int total_slots = T * 10;
+    std::vector<int> cnt(f.E, 0), off(f.E + 1, 0);
+    for (int i = 0; i < total_slots; ++i) {
+        const int e = ids[i];
+        if (e >= 0 && e < f.E) ++cnt[e];
+    }
+    int valid_slots = 0;
+    for (int e = 0; e < f.E; ++e) {
+        off[e] = valid_slots;
+        valid_slots += cnt[e];
+        if (cnt[e] > 0) {
+            ++result.U;
+            result.legacy_chunks += (cnt[e] + 7) >> 3;
+        }
+        if (cnt[e] >= 9 && cnt[e] <= 16) ++result.Q;
+    }
+    off[f.E] = valid_slots;
+
+    NC_CUDA_CHECK(cudaMemcpy(&result.num8, f.ws.num_chunks8, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    NC_CUDA_CHECK(cudaMemcpy(&result.num16, f.ws.num_chunks16, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    const int32_t poison_counter = static_cast<int32_t>(0xA5A5A5A5u);
+    const bool decode = T <= 16;
+    const bool hybrid = hybrid_enabled && T >= 9 && T <= 16;
+    std::vector<FitqMoeTestChunkMeta> expected8, expected16;
+    if (decode) {
+        for (int e = 0; e < f.E; ++e) {
+            const int c = cnt[e];
+            if (c <= 0) continue;
+            if (hybrid && c >= 9 && c <= 16) {
+                expected16.push_back({e, off[e], c, 0});
+            } else if (hybrid && c <= 8) {
+                expected8.push_back({e, off[e], c, 0});
+            } else {
+                const int n = (c + 7) >> 3;
+                for (int k = 0; k < n; ++k) {
+                    const int s = k << 3;
+                    expected8.push_back({e, off[e] + s, std::min(8, c - s), 0});
+                }
+            }
+        }
+    } else {
+        for (int e = 0; e < f.E; ++e) {
+            const int c = cnt[e];
+            if (c <= 0) continue;
+            const int n = (c + 63) >> 6;
+            for (int k = 0; k < n; ++k) {
+                const int s = k << 6;
+                expected16.push_back({e, off[e] + s, std::min(64, c - s), 0});
+            }
+        }
+    }
+
+    auto load_meta = [&](int32_t n, FitqMoeTestChunkMeta* p) -> std::vector<FitqMoeTestChunkMeta> {
+        std::vector<FitqMoeTestChunkMeta> out;
+        if (n < 0 || n > FITQ_MOE_TEST_MAX_CHUNKS) {
+            result.ok = false;
+            return out;
+        }
+        out.resize(n);
+        if (n > 0) NC_CUDA_CHECK(cudaMemcpy(out.data(), p, n * sizeof(FitqMoeTestChunkMeta), cudaMemcpyDeviceToHost));
+        return out;
+    };
+    auto check_meta = [&](const std::vector<FitqMoeTestChunkMeta>& got,
+                          const std::vector<FitqMoeTestChunkMeta>& expected,
+                          bool check_pad) {
+        if (got.size() != expected.size()) {
+            result.ok = false;
+            return;
+        }
+        for (size_t i = 0; i < got.size(); ++i) {
+            const auto& a = got[i];
+            const auto& b = expected[i];
+            if (a.expert_id != b.expert_id || a.start != b.start || a.count != b.count ||
+                (check_pad && a.pad != b.pad) || a.start < 0 || a.count <= 0 ||
+                a.start + a.count > valid_slots) {
+                result.ok = false;
+            }
+        }
+    };
+
+    if (decode) {
+        const auto got8 = load_meta(result.num8, f.ws.chunks8);
+        check_meta(got8, expected8, true);
+        if (hybrid) {
+            const auto got16 = load_meta(result.num16, f.ws.chunks16);
+            check_meta(got16, expected16, true);
+        } else if (result.num16 != poison_counter) {
+            result.ok = false; // Legacy/T<=8 must leave the M16 counter untouched.
+        }
+        if (check_savings && hybrid) {
+            if (result.num16 != result.Q || result.num8 != result.U - result.Q ||
+                result.num8 + result.num16 != result.U || result.legacy_chunks != result.U + result.Q) {
+                result.ok = false;
+            }
+        }
+    } else {
+        if (result.num8 != poison_counter) result.ok = false; // Existing M64 prefill uses only list 16.
+        const auto got16 = load_meta(result.num16, f.ws.chunks16);
+        check_meta(got16, expected16, false);
+    }
+
+    std::vector<int32_t> gather_tok(valid_slots);
+    std::vector<float> gather_wt(valid_slots);
+    if (valid_slots > 0) {
+        NC_CUDA_CHECK(cudaMemcpy(gather_tok.data(), f.dgi, valid_slots * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(gather_wt.data(), f.dgw, valid_slots * sizeof(float), cudaMemcpyDeviceToHost));
+    }
+    std::vector<char> matched(total_slots, 0);
+    for (int s = 0; s < valid_slots; ++s) {
+        int e = 0;
+        while (e < f.E && (s < off[e] || s >= off[e + 1])) ++e;
+        if (e == f.E) {
+            result.ok = false;
+            continue;
+        }
+        bool found = false;
+        for (int i = 0; i < total_slots; ++i) {
+            if (!matched[i] && ids[i] == e && i / 10 == gather_tok[s] &&
+                fitq_m8m16_float_bits(wts[i]) == fitq_m8m16_float_bits(gather_wt[s])) {
+                matched[i] = 1;
+                found = true;
+                break;
+            }
+        }
+        if (!found) result.ok = false;
+    }
+    for (int i = 0; i < total_slots; ++i) {
+        const bool valid = ids[i] >= 0 && ids[i] < f.E;
+        if (valid && !matched[i]) result.ok = false;
+    }
+
+    if (decode && noatomic) {
+        std::vector<int32_t> tok_to_slot(total_slots);
+        NC_CUDA_CHECK(cudaMemcpy(tok_to_slot.data(), f.ws.tok_to_slot, total_slots * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        std::vector<int> seen(valid_slots, 0);
+        for (int i = 0; i < total_slots; ++i) {
+            const int e = ids[i];
+            const int dst = tok_to_slot[i];
+            if (e < 0 || e >= f.E) {
+                if (dst != -1) result.ok = false;
+                continue;
+            }
+            if (dst < off[e] || dst >= off[e] + cnt[e] || dst < 0 || dst >= valid_slots) {
+                result.ok = false;
+                continue;
+            }
+            ++seen[dst];
+            if (gather_tok[dst] != i / 10 ||
+                fitq_m8m16_float_bits(gather_wt[dst]) != fitq_m8m16_float_bits(wts[i])) {
+                result.ok = false;
+            }
+        }
+        for (int n : seen) if (n != 1) result.ok = false;
+        std::vector<float> partial(static_cast<size_t>(valid_slots) * f.L);
+        if (!partial.empty()) {
+            NC_CUDA_CHECK(cudaMemcpy(partial.data(), f.ws.slot_partial, partial.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (float v : partial) if (!std::isfinite(v)) result.ok = false;
+        }
+    }
+    std::vector<float> inter_sc(static_cast<size_t>(valid_slots) * (f.H / 128));
+    if (!inter_sc.empty()) {
+        NC_CUDA_CHECK(cudaMemcpy(inter_sc.data(), f.ws.inter_scale, inter_sc.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        for (float v : inter_sc) if (!std::isfinite(v)) result.ok = false;
+    }
+}
+
+static FitqM8M16CaseResult run_fitq_m8m16_case(
+    FitqM8M16Fixture& f, cudaStream_t stream, int T, int variant, uint32_t seed,
+    bool noatomic, bool skip_bf16, bool hybrid_enabled, bool check_savings,
+    const std::vector<int32_t>* routing_ids = nullptr,
+    const std::vector<float>* routing_wts = nullptr)
+{
+    std::vector<int32_t> ids;
+    std::vector<float> wts;
+    if (routing_ids != nullptr && routing_wts != nullptr) {
+        ids = *routing_ids;
+        wts = *routing_wts;
+    } else {
+        make_fitq_m8m16_routing(T, f.E, variant, seed, ids, wts);
+    }
+    FitqM8M16CaseResult result;
+    if (ids.size() != static_cast<size_t>(T) * 10) {
+        result.ok = false;
+        return result;
+    }
+    if (check_savings) {
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < 10; ++k) {
+                for (int j = 0; j < k; ++j) {
+                    if (ids[t * 10 + k] == ids[t * 10 + j]) result.ok = false;
+                }
+            }
+        }
+    }
+    NC_CUDA_CHECK(cudaMemcpyAsync(f.dids, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    NC_CUDA_CHECK(cudaMemcpyAsync(f.dwts, wts.data(), wts.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+    poison_fitq_m8m16_fixture(f, stream, T, noatomic);
+    launch_fitq_m8m16_case(f, stream, T, noatomic, skip_bf16);
+    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+    const size_t n_out = static_cast<size_t>(T) * f.L;
+    result.out.resize(n_out);
+    NC_CUDA_CHECK(cudaMemcpy(result.out.data(), f.dacc, n_out * sizeof(float), cudaMemcpyDeviceToHost));
+    for (float v : result.out) if (!std::isfinite(v)) result.ok = false;
+    if (!skip_bf16) {
+        result.bout.resize(n_out);
+        NC_CUDA_CHECK(cudaMemcpy(result.bout.data(), f.dout, n_out * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        for (uint16_t v : result.bout) if (!std::isfinite(fitq_m8m16_bf16_float(v))) result.ok = false;
+    }
+    validate_fitq_m8m16_case(f, stream, T, ids, wts, noatomic, hybrid_enabled, check_savings, result);
+    return result;
+}
+
+static bool write_fitq_m8m16_ref(FILE* f, int kind, int T, bool noatomic, bool skip_bf16,
+                                 const FitqM8M16CaseResult& result) {
+    FitqM8M16RefHeader h{
+        FITQ_MOE_M8M16_REF_MAGIC, kind, T, noatomic ? 1 : 0, skip_bf16 ? 1 : 0,
+        static_cast<int32_t>(result.out.size())
+    };
+    bool ok = std::fwrite(&h, sizeof(h), 1, f) == 1;
+    ok = ok && std::fwrite(result.out.data(), sizeof(float), result.out.size(), f) == result.out.size();
+    if (!skip_bf16) {
+        ok = ok && std::fwrite(result.bout.data(), sizeof(uint16_t), result.bout.size(), f) == result.bout.size();
+    }
+    return ok;
+}
+
+static bool read_fitq_m8m16_ref(FILE* f, int kind, int T, int L, bool noatomic, bool skip_bf16,
+                                FitqM8M16CaseResult& result) {
+    FitqM8M16RefHeader h{};
+    if (std::fread(&h, sizeof(h), 1, f) != 1 || h.magic != FITQ_MOE_M8M16_REF_MAGIC ||
+        h.kind != kind || h.T != T || h.noatomic != (noatomic ? 1 : 0) ||
+        h.skip_bf16 != (skip_bf16 ? 1 : 0) || h.n != T * L) {
+        return false;
+    }
+    result.out.resize(h.n);
+    bool ok = std::fread(result.out.data(), sizeof(float), result.out.size(), f) == result.out.size();
+    if (!skip_bf16) {
+        result.bout.resize(h.n);
+        ok = ok && std::fread(result.bout.data(), sizeof(uint16_t), result.bout.size(), f) == result.bout.size();
+    }
+    return ok;
+}
+
+static void compare_fitq_m8m16_case(
+    FitqM8M16CaseResult& got, const FitqM8M16CaseResult& ref,
+    bool exact, bool skip_bf16, double& max_abs_diff, int64_t& bit_diffs)
+{
+    if (got.out.size() != ref.out.size() || (!skip_bf16 && got.bout.size() != ref.bout.size())) {
+        got.ok = false;
+        return;
+    }
+    for (size_t i = 0; i < got.out.size(); ++i) {
+        if (exact) {
+            if (fitq_m8m16_float_bits(got.out[i]) != fitq_m8m16_float_bits(ref.out[i])) {
+                ++bit_diffs;
+                got.ok = false;
+            }
+        } else {
+            const double d = std::fabs(static_cast<double>(got.out[i]) - static_cast<double>(ref.out[i]));
+            max_abs_diff = std::max(max_abs_diff, d);
+            if (!std::isfinite(got.out[i]) || d > 5e-4) got.ok = false;
+        }
+    }
+    if (!skip_bf16) {
+        for (size_t i = 0; i < got.bout.size(); ++i) {
+            if (exact) {
+                if (got.bout[i] != ref.bout[i]) {
+                    ++bit_diffs;
+                    got.ok = false;
+                }
+            } else {
+                const double d = std::fabs(static_cast<double>(fitq_m8m16_bf16_float(got.bout[i])) -
+                                           static_cast<double>(fitq_m8m16_bf16_float(ref.bout[i])));
+                max_abs_diff = std::max(max_abs_diff, d);
+                if (!std::isfinite(fitq_m8m16_bf16_float(got.bout[i])) || d > 0.02) got.ok = false;
+            }
+        }
+    }
+}
+
+static bool run_fitq_m8m16_graph_replay(FitqM8M16Fixture& f, cudaStream_t stream) {
+    bool all_ok = true;
+    double max_abs_diff = 0.0;
+    int64_t bit_diffs = 0;
+    for (int T : {9, 16}) {
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool noatomic = mode != 0;
+            std::vector<int32_t> initial_ids;
+            std::vector<float> initial_wts;
+            make_fitq_m8m16_routing(T, f.E, 0, 0x6400u + T, initial_ids, initial_wts);
+            if (initial_ids.size() != static_cast<size_t>(T) * 10) return false;
+            NC_CUDA_CHECK(cudaMemcpyAsync(f.dids, initial_ids.data(), initial_ids.size() * sizeof(int32_t),
+                                          cudaMemcpyHostToDevice, stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(f.dwts, initial_wts.data(), initial_wts.size() * sizeof(float),
+                                          cudaMemcpyHostToDevice, stream));
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            set_fitq_moe_w2_noatomic_override(mode);
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            NC_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+            launch_fitq_m8m16_case(f, stream, T, noatomic, true);
+            NC_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            NC_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+            for (int rep = 0; rep < 3; ++rep) {
+                const int variant = rep == 1 ? 2 : 1; // Q=0 -> Q=max -> Q=0.
+                std::vector<int32_t> ids;
+                std::vector<float> wts;
+                make_fitq_m8m16_routing(T, f.E, variant, 0x6500u + T * 31u + rep * 17u + mode, ids, wts);
+                if (ids.size() != static_cast<size_t>(T) * 10) {
+                    all_ok = false;
+                    continue;
+                }
+                NC_CUDA_CHECK(cudaMemcpyAsync(f.dids, ids.data(), ids.size() * sizeof(int32_t),
+                                              cudaMemcpyHostToDevice, stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(f.dwts, wts.data(), wts.size() * sizeof(float),
+                                              cudaMemcpyHostToDevice, stream));
+                poison_fitq_m8m16_fixture(f, stream, T, noatomic);
+                NC_CUDA_CHECK(cudaGraphLaunch(exec, stream));
+                NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+                FitqM8M16CaseResult graph_result;
+                const size_t n_out = static_cast<size_t>(T) * f.L;
+                graph_result.out.resize(n_out);
+                NC_CUDA_CHECK(cudaMemcpy(graph_result.out.data(), f.dacc, n_out * sizeof(float), cudaMemcpyDeviceToHost));
+                for (float v : graph_result.out) if (!std::isfinite(v)) graph_result.ok = false;
+                validate_fitq_m8m16_case(f, stream, T, ids, wts, noatomic, true, true, graph_result);
+
+                FitqM8M16CaseResult eager = run_fitq_m8m16_case(
+                    f, stream, T, variant, 0, noatomic, true, true, true, &ids, &wts);
+                compare_fitq_m8m16_case(graph_result, eager, noatomic, true, max_abs_diff, bit_diffs);
+                if (!eager.ok) all_ok = false;
+                if (!graph_result.ok) all_ok = false;
+            }
+            NC_CUDA_CHECK(cudaGraphExecDestroy(exec));
+            NC_CUDA_CHECK(cudaGraphDestroy(graph));
+        }
+    }
+    check_pass("64B: Hybrid M8/M16 graph replay Q=0/max/0 (T=9/16, both W2 modes)",
+               all_ok && bit_diffs == 0 && max_abs_diff < 5e-4,
+               static_cast<double>(bit_diffs), "bit_diffs");
+    return all_ok && bit_diffs == 0 && max_abs_diff < 5e-4;
+}
+
+static bool run_fitq_m8m16_cold_l2_bench(
+    cudaStream_t stream, bool hybrid, FILE* ref_file)
+{
+    FitqM8M16Fixture f(stream, 3584, 1536, 16);
+    constexpr size_t FLUSH_BYTES = 64ULL << 20;
+    uint8_t* dflush = nullptr;
+    uint8_t* dflush_read = nullptr;
+    NC_CUDA_CHECK(cudaMalloc(&dflush, FLUSH_BYTES));
+    NC_CUDA_CHECK(cudaMalloc(&dflush_read, FLUSH_BYTES));
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    NC_CUDA_CHECK(cudaEventCreate(&ev0));
+    NC_CUDA_CHECK(cudaEventCreate(&ev1));
+    bool all_ok = true;
+    std::printf("  [64C cold-L2] %s, H=3584 L=1536 E=32, 64 MiB read flush, 2 warmups + 9-run median\n",
+                hybrid ? "default-on hybrid" : "env=0 legacy");
+    for (int T : {9, 16}) {
+        std::vector<int32_t> ids;
+        std::vector<float> wts;
+        make_fitq_m8m16_routing(T, f.E, 0, 0xB000u + T, ids, wts);
+        if (ids.size() != static_cast<size_t>(T) * 10) {
+            all_ok = false;
+            continue;
+        }
+        std::vector<int> cnt(f.E, 0);
+        for (int32_t e : ids) if (e >= 0 && e < f.E) ++cnt[e];
+        int U = 0, Q = 0, legacy_chunks = 0;
+        for (int c : cnt) {
+            if (c > 0) {
+                ++U;
+                legacy_chunks += (c + 7) >> 3;
+            }
+            if (c >= 9 && c <= 16) ++Q;
+        }
+        NC_CUDA_CHECK(cudaMemcpy(f.dids, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(f.dwts, wts.data(), wts.size() * sizeof(float), cudaMemcpyHostToDevice));
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool noatomic = mode != 0;
+            set_fitq_moe_w2_noatomic_override(mode);
+            for (int w = 0; w < 2; ++w) launch_fitq_m8m16_case(f, stream, T, noatomic, true);
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<float> times;
+            for (int it = 0; it < 9; ++it) {
+                NC_CUDA_CHECK(cudaMemsetAsync(dflush, it & 255, FLUSH_BYTES, stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(dflush_read, dflush, FLUSH_BYTES, cudaMemcpyDeviceToDevice, stream));
+                NC_CUDA_CHECK(cudaEventRecord(ev0, stream));
+                launch_fitq_m8m16_case(f, stream, T, noatomic, true);
+                NC_CUDA_CHECK(cudaEventRecord(ev1, stream));
+                NC_CUDA_CHECK(cudaEventSynchronize(ev1));
+                float ms = 0.0f;
+                NC_CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                times.push_back(ms);
+            }
+            std::sort(times.begin(), times.end());
+            const float ms = times[4];
+            if (!std::isfinite(ms) || ms <= 0.0f) all_ok = false;
+            FitqM8M16BenchHeader h{FITQ_MOE_M8M16_BENCH_MAGIC, T, mode, U, Q, ms};
+            float legacy_ms = ms;
+            if (hybrid) {
+                FitqM8M16BenchHeader ref{};
+                if (std::fread(&ref, sizeof(ref), 1, ref_file) != 1 ||
+                    ref.magic != FITQ_MOE_M8M16_BENCH_MAGIC || ref.T != T ||
+                    ref.noatomic != mode || ref.U != U || ref.Q != Q || ref.ms <= 0.0f) {
+                    all_ok = false;
+                } else {
+                    legacy_ms = ref.ms;
+                }
+            } else if (std::fwrite(&h, sizeof(h), 1, ref_file) != 1) {
+                all_ok = false;
+            }
+            const double ms36 = 36.0 * ms;
+            const double legacy36 = 36.0 * legacy_ms;
+            const double logical_mib = static_cast<double>(Q) * 4838464.0 / (1024.0 * 1024.0);
+            const double delta_pct = 100.0 * (legacy_ms - ms) / legacy_ms;
+            std::printf("    T=%2d W2=%s U=%2d Q=%2d legacy_chunks=%2d hybrid_chunks=%2d "
+                        "active_W1=%4d/%4d active_W2=%3d/%3d ms=%8.4f 36L=%8.3f "
+                        "logical_save=%7.3f MiB/L (%7.3f MiB/36L) tokens/h=%11.0f",
+                        T, noatomic ? "noatomic" : "atomic  ", U, Q, legacy_chunks, U,
+                        U * (f.H / 128), legacy_chunks * (f.H / 128),
+                        U * (f.L / 128), legacy_chunks * (f.L / 128),
+                        ms, ms36, logical_mib, 36.0 * logical_mib, 100000.0 * T / ms36);
+            if (hybrid) {
+                std::printf("  A/B legacy=%8.4f delta=%+7.3f%% legacy36L=%8.3f legacy_tokens/h=%11.0f",
+                            legacy_ms, delta_pct, legacy36, 100000.0 * T / legacy36);
+            }
+            std::printf("\n");
+        }
+    }
+    NC_CUDA_CHECK(cudaEventDestroy(ev0));
+    NC_CUDA_CHECK(cudaEventDestroy(ev1));
+    cudaFree(dflush);
+    cudaFree(dflush_read);
+    set_fitq_moe_w2_noatomic_override(-1);
+    return all_ok;
+}
+
+static void test_fitq2_moe_m8m16_child(cudaStream_t stream, bool run_bench, const char* ref_path) {
+    const char* env = std::getenv("NC_FITQ2_MOE_HYBRID_M8_M16");
+    const bool hybrid = env ? (std::atoi(env) != 0) : true;
+    std::printf("\n[64] FITQ2 hybrid M8/M16 MoE (%s)\n", hybrid ? "default-on" : "env=0 legacy");
+    FILE* ref_file = std::fopen(ref_path, hybrid ? "rb" : "wb");
+    if (ref_file == nullptr) {
+        check_pass("64A: FITQ2 M8/M16 reference file", false, 1.0, "error");
+        return;
+    }
+    set_fitq_moe_m64(true);
+    set_fitq_moe_og10(false);
+    set_fitq_moe_m128_override(0);
+    bool all_ok = true;
+    double max_abs_diff = 0.0;
+    int64_t bit_diffs = 0;
+    {
+        FitqM8M16Fixture f(stream, 512, 256, 32);
+        auto process_case = [&](int kind, int T, int variant, bool noatomic, bool skip_bf16) {
+            const uint32_t seed = 0x9100u + static_cast<uint32_t>(T * 131 + variant * 17 + kind * 1009);
+            FitqM8M16CaseResult got = run_fitq_m8m16_case(
+                f, stream, T, variant, seed, noatomic, skip_bf16, hybrid, kind == 0);
+            if (!hybrid) {
+                if (!write_fitq_m8m16_ref(ref_file, kind, T, noatomic, skip_bf16, got)) got.ok = false;
+            } else {
+                FitqM8M16CaseResult ref;
+                if (!read_fitq_m8m16_ref(ref_file, kind, T, f.L, noatomic, skip_bf16, ref)) {
+                    got.ok = false;
+                } else {
+                    compare_fitq_m8m16_case(got, ref, noatomic && T <= 16, skip_bf16,
+                                            max_abs_diff, bit_diffs);
+                }
+            }
+            if (!got.ok) all_ok = false;
+            if (kind == 0 && (T == 9 || T == 16) && !noatomic && !skip_bf16) {
+                std::printf("    T=%d U=%d Q=%d legacy_chunks=%d hybrid_chunks=%d counters=(%d,%d)\n",
+                            T, got.U, got.Q, got.legacy_chunks, got.U, got.num8, got.num16);
+            }
+            if (hybrid && kind == 0 && (T == 9 || T == 16) && noatomic && skip_bf16) {
+                FitqM8M16CaseResult repeated = run_fitq_m8m16_case(
+                    f, stream, T, variant, seed, noatomic, skip_bf16, hybrid, true);
+                compare_fitq_m8m16_case(repeated, got, true, true, max_abs_diff, bit_diffs);
+                if (!repeated.ok) all_ok = false;
+            }
+        };
+
+        for (int T : {8, 9, 16, 17, 32}) {
+            const int modes = T <= 16 ? 2 : 1; // No-atomic is decode-only; T>16 stays on M64.
+            for (int mode = 0; mode < modes; ++mode) {
+                for (int skip = 0; skip < 2; ++skip) {
+                    process_case(0, T, 0, mode != 0, skip != 0);
+                }
+            }
+        }
+        for (int mode = 0; mode < 2; ++mode) {
+            for (int skip = 0; skip < 2; ++skip) {
+                process_case(1, 16, 3, mode != 0, skip != 0);
+            }
+        }
+        if (hybrid) {
+            if (!run_fitq_m8m16_graph_replay(f, stream)) all_ok = false;
+        }
+    }
+    if (run_bench) {
+        if (!run_fitq_m8m16_cold_l2_bench(stream, hybrid, ref_file)) all_ok = false;
+    }
+    if (std::fclose(ref_file) != 0) all_ok = false;
+    set_fitq_moe_w2_noatomic_override(-1);
+    set_fitq_moe_m128_override(-1);
+    set_fitq_moe_m64(false);
+    std::printf("    parity max_abs_diff=%.9g bit_diffs=%lld\n",
+                max_abs_diff, static_cast<long long>(bit_diffs));
+    check_pass(hybrid ? "64A: Hybrid M8/M16 parity/index/fallbacks" : "64A: env=0 legacy reference/index/fallbacks",
+               all_ok && bit_diffs == 0, static_cast<double>(bit_diffs), "bit_diffs");
+}
+
+static bool run_fitq_m8m16_exec_child(
+    const char* exe_path, const char* ref_path, bool hybrid, bool run_bench)
+{
+    const pid_t pid = fork();
+    if (pid == 0) {
+        if (setenv("NC_FITQ2_MOE_K128", "1", 1) != 0) _exit(126);
+        if (hybrid) {
+            if (unsetenv("NC_FITQ2_MOE_HYBRID_M8_M16") != 0) _exit(126);
+        } else if (setenv("NC_FITQ2_MOE_HYBRID_M8_M16", "0", 1) != 0) {
+            _exit(126);
+        }
+        execl(exe_path, exe_path, "--moe-m8m16-child", ref_path,
+              run_bench ? "--bench" : "--no-bench", static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    if (pid < 0) return false;
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid) return false;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static void run_fitq2_moe_m8m16_isolated(bool run_bench) {
+    char exe_path[4096];
+    const ssize_t exe_len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+    if (exe_len <= 0) {
+        check_pass("64: Hybrid M8/M16 readlink(/proc/self/exe)", false, 1.0, "error");
+        return;
+    }
+    exe_path[exe_len] = '\0';
+    char ref_path[] = "/tmp/nc-moe-m8m16-ref-XXXXXX";
+    const int ref_fd = mkstemp(ref_path);
+    if (ref_fd < 0) {
+        check_pass("64: Hybrid M8/M16 temporary reference", false, 1.0, "error");
+        return;
+    }
+    close(ref_fd);
+    const bool legacy_ok = run_fitq_m8m16_exec_child(exe_path, ref_path, false, run_bench);
+    check_pass("64: env=0 legacy child (fork + execl)", legacy_ok, legacy_ok ? 0.0 : 1.0, "error");
+    bool hybrid_ok = false;
+    if (legacy_ok) hybrid_ok = run_fitq_m8m16_exec_child(exe_path, ref_path, true, run_bench);
+    check_pass("64: default-on hybrid child (fork + execl)", hybrid_ok, hybrid_ok ? 0.0 : 1.0, "error");
+    unlink(ref_path);
+}
+
 static void test_fitq2_moe_w2_noatomic(cudaStream_t stream) {
     std::mt19937 rng(62001);
     std::normal_distribution<float> nd(0.0f, 0.5f);
@@ -14181,6 +15021,10 @@ int main(int argc, char** argv) {
     bool only_r9 = false;
     bool only_r10 = false;
     bool only_63 = false;
+    bool only_m8m16 = false;
+    bool child_m8m16 = false;
+    bool bench_requested = false;
+    const char* m8m16_ref_path = nullptr;
     bool run_bench = true;
     int part = 0; // 0 = everything; 1/2/3 = disjoint thirds of the suite list (run in parallel on separate GPUs)
     for (int i = 1; i < argc; ++i) {
@@ -14190,9 +15034,17 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--only-r9") only_r9 = true;
         if (std::string(argv[i]) == "--only-r10") only_r10 = true;
         if (std::string(argv[i]) == "--only-63") only_63 = true;
+        if (std::string(argv[i]) == "--only-moe-m8m16") only_m8m16 = true;
+        if (std::string(argv[i]) == "--bench") { run_bench = true; bench_requested = true; }
+        if (std::string(argv[i]) == "--no-bench") run_bench = false;
+        if (std::string(argv[i]) == "--moe-m8m16-child" && i + 1 < argc) {
+            child_m8m16 = true;
+            m8m16_ref_path = argv[++i];
+        }
         if (std::string(argv[i]) == "--part" && i + 1 < argc) part = std::atoi(argv[i + 1]);
         if (std::string(argv[i]) == "--san") { only_r10 = true; run_bench = false; }
     }
+    if ((only_m8m16 || child_m8m16) && !bench_requested) run_bench = false;
     auto dev = detect_device(0);
     std::printf("=== NemoChonk-Nano Custom SM120/SM121 Engine Verification Suite ===\n");
     std::printf("GPU: %s (SM %d.%d, %d SMs)\n\n", dev.name.c_str(), dev.sm_major, dev.sm_minor, dev.sm_count);
@@ -14206,6 +15058,19 @@ int main(int argc, char** argv) {
     const bool p1 = (part == 0 || part == 1), p2 = (part == 0 || part == 2), p3 = (part == 0 || part == 3);
     if (only_63) {
         test_rdma_ar_wide_v2_exactness(stream);
+        cublasLtDestroy(lt);
+        cudaStreamDestroy(stream);
+        std::printf("\n=== Summary: %s (%d failures) ===\n", g_failed == 0 ? "ALL PASSED" : "FAILED", g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
+    if (child_m8m16 || only_m8m16) {
+        if (child_m8m16 && m8m16_ref_path != nullptr) {
+            test_fitq2_moe_m8m16_child(stream, run_bench, m8m16_ref_path);
+        } else if (only_m8m16) {
+            run_fitq2_moe_m8m16_isolated(run_bench);
+        } else {
+            check_pass("64: Hybrid M8/M16 child reference path", false, 1.0, "error");
+        }
         cublasLtDestroy(lt);
         cudaStreamDestroy(stream);
         std::printf("\n=== Summary: %s (%d failures) ===\n", g_failed == 0 ? "ALL PASSED" : "FAILED", g_failed);
@@ -14279,6 +15144,7 @@ int main(int argc, char** argv) {
     test_fitq2_round25_kernels(stream);
     test_fitq2_round26_kernels(stream);
     test_fitq2_round27_kernels(stream);
+    run_fitq2_moe_m8m16_isolated(run_bench && bench_requested);
     test_fitq2_moe_w2_noatomic(stream);
     test_rdma_ar_wide_v2_exactness(stream);
     }

@@ -10955,7 +10955,8 @@ void NemoChonkEngine::nvme_send_ack(const TpCmdHeader& hdr, bool success,
 
 bool NemoChonkEngine::nvme_check_prefix(
     const std::vector<int>& toks, const std::vector<ImageSpanKey>& img_spans,
-    nvme_prefix::LookupResult& hit)
+    nvme_prefix::LookupResult& hit,
+    int ram_best_global_idx, int ram_best_len)
 {
     hit = {};
     if (!nvme_cache_ || !paged_kv_enabled_ || !tp_.is_master() || toks.empty() ||
@@ -10973,6 +10974,8 @@ bool NemoChonkEngine::nvme_check_prefix(
     if (!hit.found || !nvme_identity_matches_config(hit.metadata, nvme_config_))
         { hit = {}; return false; }
     const auto& m = hit.metadata;
+    if (!nvme_prefix::should_use_nvme_hit(ram_best_global_idx, ram_best_len, m.num_tokens))
+        { hit = {}; return false; }
     const uint64_t expected_pages =
         (m.num_tokens + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
     if (!m.num_tokens || m.num_tokens > request.tokens.size() ||
@@ -11252,6 +11255,13 @@ bool NemoChonkEngine::nvme_load_prefix(
             prefix_span_keys.push_back(s);
     }
     if (prefix_span_keys.size() != prefix_spans.size()) return false;
+
+    // Pre-check capacity (+1 page for post-restore COW on the shared last page)
+    // before evicting any unpinned RAM prefixes or clearing the target slot.
+    const uint64_t avail_pages =
+        static_cast<uint64_t>(std::max(0, kv_pool_.free_page_count())) +
+        static_cast<uint64_t>(std::max(0, count_reclaimable_unprotected_pages(-1)));
+    if (avail_pages < m.num_pages + 1ULL) return false;
 
     int target = -1;
     uint64_t oldest_lru = UINT64_MAX;
@@ -13716,11 +13726,17 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     }
                 }
 
-                // Optional disk prefix admission, only after the request/spans have
-                // moved into the session and only when RAM had no global hit.
-                if (paged_kv_enabled_ && best_global_idx < 0 && nvme_cache_) {
+                // Optional disk prefix admission when RAM had no hit or only a shorter
+                // partial hit (for example, a shared system prompt while a longer session
+                // snapshot sits on NVMe). Existing RAM pin stays intact until load succeeds.
+                if (paged_kv_enabled_ && nvme_cache_ &&
+                    nvme_prefix::should_check_nvme_prefix(
+                        best_global_idx, best_len, sess->req.prompt_ids.size())) {
                     nvme_prefix::LookupResult nvme_hit{};
-                    if (nvme_check_prefix(sess->req.prompt_ids, sess->image_spans, nvme_hit)) {
+                    if (nvme_check_prefix(sess->req.prompt_ids, sess->image_spans, nvme_hit,
+                                          best_global_idx, best_len) &&
+                        nvme_prefix::should_use_nvme_hit(
+                            best_global_idx, best_len, nvme_hit.metadata.num_tokens)) {
                         int nvme_target = -1;
                         if (nvme_load_prefix(chosen_slot, nvme_target, nvme_hit,
                                              sess->req.prompt_ids, sess->image_spans,
@@ -13729,6 +13745,9 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                             best_len = static_cast<int>(nvme_hit.metadata.num_tokens);
                             pin_prefix_for_slot(chosen_slot, best_global_idx);
                             sess->forced_ckpt_pos = 0;
+                            if (sess->stable_prompt_end > 0 && sess->stable_prompt_end <= best_len) {
+                                sess->stable_prompt_end = 0;
+                            }
                         }
                     }
                 }
@@ -17143,7 +17162,8 @@ void NemoChonkEngine::run_tp_worker_loop() {
                 if (s >= 0 && s < static_cast<int>(slots_.size()) &&
                     target >= 0 && target < static_cast<int>(global_prefixes_.size())) {
                     auto& dst = global_prefixes_[target];
-                    if (!dst.pages.empty()) { dst.pages.clear(); dst.export_pin = 0; }
+                    dst.pages.clear();
+                    dst.export_pin = 0;
                     static const std::vector<int> empty_toks;
                     static const std::vector<ImageSpanKey> empty_imgs;
                     slots_[s].save_checkpoint(dst, empty_toks, empty_imgs,

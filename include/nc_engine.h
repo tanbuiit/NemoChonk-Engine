@@ -449,7 +449,9 @@ private:
     void init_nvme_prefix_cache();
     bool nvme_check_prefix(const std::vector<int>& toks,
                            const std::vector<ImageSpanKey>& img_spans,
-                           nvme_prefix::LookupResult& hit);
+                           nvme_prefix::LookupResult& hit,
+                           int ram_best_global_idx = -1,
+                           int ram_best_len = 0);
     bool nvme_load_prefix(int slot_idx, int& target_idx,
                           const nvme_prefix::LookupResult& hit,
                           const std::vector<int>& toks,

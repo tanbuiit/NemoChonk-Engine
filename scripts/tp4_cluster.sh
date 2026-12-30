@@ -729,7 +729,9 @@ tp4_worker_mounts() {
   fi
   WMOUNTS+=(-v "${WORKER_BIN_DIR[i]}:/opt/nemochonk/bin:ro")
   if [[ -n "${NC_NVME_PREFIX_DIR:-}" ]]; then
-    wssh_n "${i}" mkdir -p "${NC_NVME_PREFIX_DIR}" || die "Failed to create ${NC_NVME_PREFIX_DIR} on $(whost "${i}")."
+    if [[ "${DRY_RUN:-0}" != "1" ]]; then
+      wssh_n "${i}" mkdir -p "${NC_NVME_PREFIX_DIR}" || die "Failed to create ${NC_NVME_PREFIX_DIR} on $(whost "${i}")."
+    fi
     WMOUNTS+=(-v "${NC_NVME_PREFIX_DIR}:${NC_NVME_PREFIX_DIR}:rw")
   fi
 }

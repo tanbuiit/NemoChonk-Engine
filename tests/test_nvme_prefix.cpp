@@ -309,6 +309,41 @@ void test_multi_evict_and_large_multichunk() {
     }
 }
 
+
+static void test_partial_ram_hit_upgrade_policy() {
+    CHECK(NVME_PARTIAL_HIT_MIN_GAIN == 8192ULL);
+
+    // No RAM hit -> always check NVMe and accept any non-empty NVMe hit.
+    CHECK(should_check_nvme_prefix(-1, 0, 1024));
+    CHECK(should_check_nvme_prefix(0, 0, 1024));
+    CHECK(!should_use_nvme_hit(-1, 0, 0));
+    CHECK(should_use_nvme_hit(-1, 0, 32768));
+    CHECK(should_use_nvme_hit(2, 0, 4096));
+
+    // Warm turn (small uncached tail < 8192) -> skip NVMe lookup completely.
+    CHECK(!should_check_nvme_prefix(1, 200000, 200000));
+    CHECK(!should_check_nvme_prefix(1, 200000, 200512));
+    CHECK(!should_check_nvme_prefix(1, 9216, 9216 + 8191));
+
+    // Shared system prompt hit with >= 8192 uncached tokens -> check NVMe.
+    CHECK(should_check_nvme_prefix(1, 9216, 9216 + 8192));
+    CHECK(should_check_nvme_prefix(1, 9216, 254827));
+
+    // Only upgrade from RAM hit when NVMe snapshot gains >= 8192 tokens.
+    CHECK(!should_use_nvme_hit(1, 9216, 0));
+    CHECK(!should_use_nvme_hit(1, 9216, 4096));
+    CHECK(!should_use_nvme_hit(1, 9216, 9216));
+    CHECK(!should_use_nvme_hit(1, 9216, 9216 + 8191));
+    CHECK(should_use_nvme_hit(1, 9216, 9216 + 8192));
+    CHECK(should_use_nvme_hit(1, 9216, 250000));
+
+    // Explicit custom threshold override.
+    CHECK(!should_check_nvme_prefix(1, 1000, 2000, 2048));
+    CHECK(should_check_nvme_prefix(1, 1000, 3048, 2048));
+    CHECK(!should_use_nvme_hit(1, 1000, 3047, 2048));
+    CHECK(should_use_nvme_hit(1, 1000, 3048, 2048));
+}
+
 int main() {
     test_env_and_disabled();
     test_roundtrip_and_longest_prefix();
@@ -319,5 +354,6 @@ int main() {
     test_atomic_cleanup();
     test_lru_and_free_floor();
     test_multi_evict_and_large_multichunk();
+    test_partial_ram_hit_upgrade_policy();
     std::puts("nvme_prefix: all tests passed");
 }

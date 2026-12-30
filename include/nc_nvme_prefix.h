@@ -89,6 +89,31 @@ static_assert(sizeof(Header) == HEADER_BYTES && alignof(Header) == HEADER_BYTES)
 uint32_t compute_header_crc32(const Header& header);
 uint64_t hash_tokens(const std::vector<int32_t>& tokens);
 uint64_t hash_image_spans(const std::vector<ImageSpan>& spans);
+
+static constexpr uint64_t NVME_PARTIAL_HIT_MIN_GAIN = 8192ULL;
+
+inline bool should_check_nvme_prefix(
+    int ram_best_global_idx,
+    int ram_best_len,
+    size_t req_len,
+    uint64_t min_upgrade_gain = NVME_PARTIAL_HIT_MIN_GAIN) noexcept
+{
+    if (ram_best_global_idx < 0 || ram_best_len <= 0) return true;
+    if (req_len <= static_cast<size_t>(ram_best_len)) return false;
+    return (req_len - static_cast<size_t>(ram_best_len)) >= min_upgrade_gain;
+}
+
+inline bool should_use_nvme_hit(
+    int ram_best_global_idx,
+    int ram_best_len,
+    uint64_t nvme_hit_tokens,
+    uint64_t min_upgrade_gain = NVME_PARTIAL_HIT_MIN_GAIN) noexcept
+{
+    if (nvme_hit_tokens == 0ULL) return false;
+    if (ram_best_global_idx < 0 || ram_best_len <= 0) return true;
+    if (nvme_hit_tokens <= static_cast<uint64_t>(ram_best_len)) return false;
+    return (nvme_hit_tokens - static_cast<uint64_t>(ram_best_len)) >= min_upgrade_gain;
+}
 class Cache {
 public:
     explicit Cache(Config config = Config::from_env());

@@ -14336,7 +14336,7 @@ static bool run_fitq_m8m16_cold_l2_bench(
 }
 
 static void test_fitq2_moe_m8m16_child(cudaStream_t stream, bool run_bench, const char* ref_path) {
-    const char* env = std::getenv("NC_FITQ2_MOE_HYBRID_M8_M16");
+    const char* env = std::getenv("NC_FITQ2_MOE_HYBRID_M8M16");
     const bool hybrid = env ? (std::atoi(env) != 0) : true;
     std::printf("\n[64] FITQ2 hybrid M8/M16 MoE (%s)\n", hybrid ? "default-on" : "env=0 legacy");
     FILE* ref_file = std::fopen(ref_path, hybrid ? "rb" : "wb");
@@ -14417,8 +14417,8 @@ static bool run_fitq_m8m16_exec_child(
     if (pid == 0) {
         if (setenv("NC_FITQ2_MOE_K128", "1", 1) != 0) _exit(126);
         if (hybrid) {
-            if (unsetenv("NC_FITQ2_MOE_HYBRID_M8_M16") != 0) _exit(126);
-        } else if (setenv("NC_FITQ2_MOE_HYBRID_M8_M16", "0", 1) != 0) {
+            if (unsetenv("NC_FITQ2_MOE_HYBRID_M8M16") != 0) _exit(126);
+        } else if (setenv("NC_FITQ2_MOE_HYBRID_M8M16", "0", 1) != 0) {
             _exit(126);
         }
         execl(exe_path, exe_path, "--moe-m8m16-child", ref_path,

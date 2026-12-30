@@ -10056,7 +10056,7 @@ void launch_moe_fitq2_latent(
             return e ? (std::atoi(e) != 0) : false;
         }();
         static const bool env_moe_hybrid_m8_m16 = []() {
-            const char* e = std::getenv("NC_FITQ2_MOE_HYBRID_M8_M16");
+            const char* e = std::getenv("NC_FITQ2_MOE_HYBRID_M8M16");
             return e ? (std::atoi(e) != 0) : true;
         }();
         const bool use_hybrid =

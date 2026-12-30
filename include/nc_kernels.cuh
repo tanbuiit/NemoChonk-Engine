@@ -6,6 +6,7 @@
 #include <cstdint>
 
 #include "nc_types.h"
+#include "nc_dsa_split.h"
 
 namespace nc {
 
@@ -837,6 +838,18 @@ struct SmqaLaneBatch {
     const uint32_t* page_table[MAX_LANES]; // nullptr (flat) OR device [table_stride] table (paged)
 };
 
+struct alignas(16) DsaLaneSplitPlan {
+    uint32_t owner_mask;       // bit l: 0 -> rank 0 owns lane l, 1 -> rank 1
+    int32_t  rank;             // local rank, 0 or 1
+    int32_t  valid;            // 1 only if scoring + AG may use owner path; otherwise replicated fallback
+    int32_t  num_lanes;        // validated active lane count
+    int32_t  total_rows;       // validated sum(rows), <= 32
+    int32_t  xfer_rows;        // max(count[0], count[1]); common padded wire rows
+    int32_t  count[2];         // valid compact rows owned by each rank
+    int32_t  rows[2][SmqaLaneBatch::MAX_LANES]; // global row IDs, ascending within each rank
+};
+static_assert(sizeof(DsaLaneSplitPlan) == 288, "DsaLaneSplitPlan layout");
+
 // Round 7 Frontier 1: Single-launch multi-layer COW physical page clone (9L Nano / 13L Flash)
 void launch_kv_idx_copy_page(
     uint8_t* kv_base,
@@ -950,6 +963,15 @@ struct DsaSharedPlan {
     DsaSharedSpan spans[MAX_SPANS];
 };
 
+void launch_dsa_lane_split_build(
+    const SmqaLaneBatch* d_batch,
+    DsaLaneSplitPlan* d_plan,
+    int rank,
+    int topk,
+    int min_l,
+    int host_ok,
+    cudaStream_t stream);
+
 void launch_dsa_indexer_score_topk_lanes_dev(
     const uint8_t* q_fp8,
     const float* weights,
@@ -962,7 +984,9 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     cudaStream_t stream,
     int total_rows = 0,
     const DsaSharedPlan* d_shared_plan = nullptr,
-    int dsa_n_heads = 4);
+    int dsa_n_heads = 4,
+    DsaLaneSplitPlan* d_lane_split = nullptr,
+    int lane_split_rank = -1);
 
 void launch_sparse_mqa_write_fp8_kv_strided_lanes_dev(
     const __nv_bfloat16* kv_buf,

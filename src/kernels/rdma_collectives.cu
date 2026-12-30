@@ -1,5 +1,6 @@
 #include "nc_rdma.h"
 #include "nc_types.h"
+#include "nc_kernels.cuh"
 
 #include <cmath>
 #include <cstdio>
@@ -1335,6 +1336,91 @@ __global__ void __launch_bounds__(256) rdma_dsa_topk_ag_unpack_kernel(
     if (finish_seq_off >= 0) {
         rdma_finish_grid(ch, s_base + static_cast<uint64_t>(finish_seq_off));
     }
+}
+
+__global__ void __launch_bounds__(256) rdma_dsa_lane_topk_pack_kernel(
+    RdmaDevChannel ch,
+    const DsaLaneSplitPlan* __restrict__ plan,
+    const int32_t* __restrict__ idx_topk,
+    int topk)
+{
+    if (plan == nullptr || plan->valid == 0) return;
+    const uint64_t s = rdma_next_seq(ch);
+    const int slot = rdma_slot(s);
+    const size_t row_bytes = static_cast<size_t>(topk) * sizeof(int32_t);
+    const uint32_t nbytes = static_cast<uint32_t>(
+        static_cast<size_t>(plan->xfer_rows) * row_bytes);
+    const int r = static_cast<int>(blockIdx.x);
+    if (r < plan->xfer_rows) {
+        int4* dst_v = reinterpret_cast<int4*>(
+            ch.src[slot][ch.rank] + static_cast<size_t>(r) * row_bytes);
+        if (r < plan->count[ch.rank]) {
+            const int global_row = plan->rows[ch.rank][r];
+            const int4* src_v = reinterpret_cast<const int4*>(
+                idx_topk + static_cast<size_t>(global_row) * topk);
+            for (int v = static_cast<int>(threadIdx.x); v < (topk >> 2); v += 256) {
+                dst_v[v] = src_v[v];
+            }
+        } else {
+            for (int v = static_cast<int>(threadIdx.x); v < (topk >> 2); v += 256) {
+                dst_v[v] = make_int4(-1, -1, -1, -1);
+            }
+        }
+    }
+    rdma_post_grid(ch, s, nbytes, RDMA_OP_ALLREDUCE);
+}
+
+__global__ void __launch_bounds__(32) rdma_dsa_lane_topk_wait_kernel(
+    RdmaDevChannel ch,
+    const DsaLaneSplitPlan* __restrict__ plan,
+    int topk)
+{
+    if (plan == nullptr || plan->valid == 0) return;
+    const uint64_t s = rdma_next_seq(ch);
+    const int slot = rdma_slot(s);
+    const uint32_t nbytes = static_cast<uint32_t>(
+        static_cast<size_t>(plan->xfer_rows) * static_cast<size_t>(topk) * sizeof(int32_t));
+    const bool dual = ch.num_rails >= 2 && nbytes >= ch.dual_rail_bytes;
+    const int lane = static_cast<int>(threadIdx.x);
+    if (lane < ch.world) {
+        if (lane == ch.rank) {
+            while (rdma_ld_acquire_sys(&ch.post[slot]->seq) != s) {}
+        } else {
+            const RdmaFlag* f0 = ch.wait[slot][lane][0];
+            while (rdma_ld_acquire_sys(&f0->seq) != s) {}
+            if (dual) {
+                const RdmaFlag* f1 = ch.wait[slot][lane][1];
+                while (rdma_ld_acquire_sys(&f1->seq) != s) {}
+            }
+        }
+    }
+    __syncwarp();
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+}
+
+__global__ void __launch_bounds__(256) rdma_dsa_lane_topk_unpack_kernel(
+    RdmaDevChannel ch,
+    const DsaLaneSplitPlan* __restrict__ plan,
+    int32_t* __restrict__ idx_topk,
+    int topk)
+{
+    if (plan == nullptr || plan->valid == 0) return;
+    const uint64_t s = rdma_next_seq(ch);
+    const int slot = rdma_slot(s);
+    const size_t row_bytes = static_cast<size_t>(topk) * sizeof(int32_t);
+    const int peer = 1 - ch.rank;
+    const int r = static_cast<int>(blockIdx.x);
+    if (r < plan->count[peer]) {
+        const uint8_t* src_row = ch.src[slot][peer] + static_cast<size_t>(r) * row_bytes;
+        int4* dst_v = reinterpret_cast<int4*>(
+            idx_topk + static_cast<size_t>(plan->rows[peer][r]) * topk);
+        for (int v = static_cast<int>(threadIdx.x); v < (topk >> 2); v += 256) {
+            const uint4 u = rdma_ld_cv16(src_row + static_cast<size_t>(v) * 16);
+            dst_v[v] = make_int4(static_cast<int32_t>(u.x), static_cast<int32_t>(u.y),
+                                 static_cast<int32_t>(u.z), static_cast<int32_t>(u.w));
+        }
+    }
+    rdma_finish_grid(ch, s);
 }
 
 // ============================================================================
@@ -6681,6 +6767,23 @@ void launch_rdma_dsa_topk_allgather(
             launch_unpack(rounds[w0 + last], static_cast<uint32_t>(last), last);
         }
     }
+}
+
+void launch_rdma_dsa_lane_topk_allgather(
+    const RdmaDevChannel& ch,
+    const SmqaLaneBatch* d_batch,
+    const DsaLaneSplitPlan* d_plan,
+    int32_t* idx_topk,
+    int topk,
+    cudaStream_t stream)
+{
+    if (d_batch == nullptr || d_plan == nullptr || idx_topk == nullptr ||
+        topk != 2048 || ch.world != 2 || (ch.rank != 0 && ch.rank != 1)) {
+        return;
+    }
+    rdma_dsa_lane_topk_pack_kernel<<<32, 256, 0, stream>>>(ch, d_plan, idx_topk, topk);
+    rdma_dsa_lane_topk_wait_kernel<<<1, 32, 0, stream>>>(ch, d_plan, topk);
+    rdma_dsa_lane_topk_unpack_kernel<<<32, 256, 0, stream>>>(ch, d_plan, idx_topk, topk);
 }
 
 void launch_test_rdma_pipe_reduce_wide(

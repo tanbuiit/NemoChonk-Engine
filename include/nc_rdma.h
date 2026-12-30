@@ -9,6 +9,9 @@
 
 namespace nc {
 
+struct SmqaLaneBatch;
+struct DsaLaneSplitPlan;
+
 // ============================================================================
 // Bare-Metal Direct ConnectX-7 Full-Mesh RDMA Collectives (DGX Spark GB10 TP=2/4)
 //
@@ -517,6 +520,14 @@ void launch_rdma_dsa_topk_allgather(
     const DsaSpRound* rounds,
     int n_rounds,
     bool use_u16,
+    cudaStream_t stream);
+
+void launch_rdma_dsa_lane_topk_allgather(
+    const RdmaDevChannel& ch,
+    const SmqaLaneBatch* d_batch,
+    const DsaLaneSplitPlan* d_plan,
+    int32_t* idx_topk,
+    int topk,
     cudaStream_t stream);
 
 // Single-GPU unit-test & microbenchmark entry point for P7A fused RS-Reduce + WideResidual kernel

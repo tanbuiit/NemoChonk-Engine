@@ -13646,9 +13646,7 @@ static uint32_t fitq_m8m16_float_bits(float v) {
 }
 
 static float fitq_m8m16_bf16_float(uint16_t v) {
-    __nv_bfloat16 b;
-    std::memcpy(&b, &v, sizeof(b));
-    return __bfloat162float(b);
+    return __bfloat162float(__ushort_as_bfloat16(v));
 }
 
 // variant 0: exact 1/8/9/16 boundaries and mixed hot/cold experts

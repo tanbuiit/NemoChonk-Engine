@@ -4,9 +4,13 @@
 
 #if defined(__CUDACC__)
 #define NC_DSA_SPLIT_HD __host__ __device__ __forceinline__
-#define NC_DSA_SPLIT_UNROLL _Pragma("unroll")
 #else
 #define NC_DSA_SPLIT_HD inline
+#endif
+
+#if defined(__CUDA_ARCH__)
+#define NC_DSA_SPLIT_UNROLL _Pragma("unroll")
+#else
 #define NC_DSA_SPLIT_UNROLL
 #endif
 

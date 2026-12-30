@@ -362,7 +362,7 @@ struct FitqStreamWorkspace {
     cudaStream_t bound_stream = nullptr;
     bool in_use               = false;
 
-    // A8 dynamic quantized activations (supports up to T=4096 x 1536 OR M=16 x 22528)
+    // A8 dynamic quantized activations (supports up to T=4096 x 1536 OR M=32 x 22528)
     uint32_t* a8_q            = nullptr; // packed int8x4 [max_elems / 4]
     float*    a8_scale        = nullptr; // [max_elems / 128]
     float*    a8_sum          = nullptr; // [4096] (for fq5 +13.5 * S[m] bias)
@@ -412,6 +412,14 @@ static inline int fitq_decode_max_m() {
     static const int v = []() {
         const char* e = std::getenv("NC_FITQ2_DECODE_M32");
         return (e && std::atoi(e) == 0) ? 16 : 32;
+    }();
+    return v;
+}
+
+static inline bool fitq_lmhead_m32_enabled() {
+    static const bool v = []() {
+        const char* e = std::getenv("NC_FITQ2_LMHEAD_M32");
+        return !(e && std::atoi(e) == 0);
     }();
     return v;
 }
@@ -466,7 +474,7 @@ FitqStreamWorkspace& get_fitq_ws(cudaStream_t stream) {
 // 1. Input Rotation + Block-128 Dynamic INT8 Quantization (Normative FITQ 2.0 A8)
 // ============================================================================
 
-// Low-batch (M <= 16) and Prefill row quantizer: 1 CTA of 16 warps (512 thr) per token m -> zero atomics!
+// Decode/Prefill row quantizer: 1 CTA of 16 warps (512 thr) per token m -> zero atomics!
 __global__ void fitq_rot_quant_a8_decode_kernel(
     const __nv_bfloat16* __restrict__ X,
     const uint32_t* __restrict__ sign_in,
@@ -1400,7 +1408,8 @@ __global__ void fitq_rot_out_f32_kernel(
 
 // ============================================================================
 // 2. High-Speed A8 s8x s8 IMMA Decode GEMM (m16n8k32 + 3-stage cp.async evict_first!)
-//    - Mode A (Split-K N16/CTA): NW=4 or NW=8, NM=1 (M<=8) or NM=2 (M<=16)
+//    - Mode A (Split-K N16/CTA): NW=4 or NW=8, NM=1 (M<=8), NM=2 (M<=16),
+//      and F32_OUT NM=3/4 (M=17..32) for single-pass LM-head decode.
 //      Used for rot_out==1 (lm_head), F32_OUT, and small N <= 1536 (routed_down).
 //    - Mode B (Fused-WHT128 N128/CTA): 8 N16 stripes x SPLIT_W (1 or 2) warps,
 //      NM=1 (M<=8) or NM=2 (M<=16), fuses WHT-128 + sign_out + ACCUM_Y in SMEM!
@@ -8649,6 +8658,32 @@ void dispatch_a8_imma_linear(
             fitq_a8_imma_splitk_kernel<CODE, 4, 1, F32_OUT, ACCUM_Y><<<grid, 128, 0, stream>>>(
                 A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
         }
+    } else if constexpr (F32_OUT) {
+        if (M <= 16 || !fitq_lmhead_m32_enabled()) {
+            if (use_nw8) {
+                fitq_a8_imma_splitk_kernel<CODE, 8, 2, F32_OUT, ACCUM_Y><<<grid, 256, 0, stream>>>(
+                    A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
+            } else {
+                fitq_a8_imma_splitk_kernel<CODE, 4, 2, F32_OUT, ACCUM_Y><<<grid, 128, 0, stream>>>(
+                    A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
+            }
+        } else if (M <= 24) {
+            if (use_nw8) {
+                fitq_a8_imma_splitk_kernel<CODE, 8, 3, F32_OUT, ACCUM_Y><<<grid, 256, 0, stream>>>(
+                    A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
+            } else {
+                fitq_a8_imma_splitk_kernel<CODE, 4, 3, F32_OUT, ACCUM_Y><<<grid, 128, 0, stream>>>(
+                    A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
+            }
+        } else {
+            if (use_nw8) {
+                fitq_a8_imma_splitk_kernel<CODE, 8, 4, F32_OUT, ACCUM_Y><<<grid, 256, 0, stream>>>(
+                    A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
+            } else {
+                fitq_a8_imma_splitk_kernel<CODE, 4, 4, F32_OUT, ACCUM_Y><<<grid, 128, 0, stream>>>(
+                    A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
+            }
+        }
     } else {
         if (use_nw8) {
             fitq_a8_imma_splitk_kernel<CODE, 8, 2, F32_OUT, ACCUM_Y><<<grid, 256, 0, stream>>>(
@@ -8815,15 +8850,24 @@ void launch_fitq_a8_decode_impl(
     const bool rot_out = (W.fitq_rot_out > 1);
     const size_t y_elem_bytes = F32_OUT ? sizeof(float) : sizeof(__nv_bfloat16);
 
-    // Process up to 32 rows in a SINGLE weight pass (NM=1..4) for rot_out BF16 decode; 16 rows for F32/non-rot
-    const int row_step = (!F32_OUT && rot_out && (W.N >> 7) >= 1 && (W.N >> 7) <= 512) ? fitq_decode_max_m() : 16;
+    // BF16 rot_out decode already processes up to 32 rows in one weight pass. F32_OUT uses
+    // the same NM=3/4 N16 kernel for R=17..32 when enabled, quantizing every row exactly once.
+    const bool single_pass_f32 = F32_OUT && M > 16 && M <= 32 && fitq_lmhead_m32_enabled();
+    const int row_step = single_pass_f32 ? 32 :
+        ((!F32_OUT && rot_out && (W.N >> 7) >= 1 && (W.N >> 7) <= 512) ? fitq_decode_max_m() : 16);
+    if (single_pass_f32) {
+        fitq_rot_quant_a8_decode_kernel<<<M, 512, 0, stream>>>(
+            X, W.fitq_sign_in, ws.a8_q, ws.a8_scale, (code_i == 2) ? ws.a8_sum : nullptr, W.K);
+    }
     for (int m0 = 0; m0 < M; m0 += row_step) {
         int mb = std::min(row_step, M - m0);
         const __nv_bfloat16* xm = X + static_cast<int64_t>(m0) * W.K;
         void* ym = static_cast<uint8_t*>(Y) + static_cast<int64_t>(m0) * W.N * y_elem_bytes;
 
-        fitq_rot_quant_a8_decode_kernel<<<mb, 512, 0, stream>>>(
-            xm, W.fitq_sign_in, ws.a8_q, ws.a8_scale, (code_i == 2) ? ws.a8_sum : nullptr, W.K);
+        if (!single_pass_f32) {
+            fitq_rot_quant_a8_decode_kernel<<<mb, 512, 0, stream>>>(
+                xm, W.fitq_sign_in, ws.a8_q, ws.a8_scale, (code_i == 2) ? ws.a8_sum : nullptr, W.K);
+        }
 
         if constexpr (!F32_OUT) {
             dispatch_fitq_prequant_decode_bf16(

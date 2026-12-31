@@ -530,6 +530,28 @@ void launch_fitq_dual_gate_down(
     int M,
     cudaStream_t stream);
 
+// Test-only views of the existing stream workspace; no hybrid-specific allocation is added.
+struct FitqMoeTestChunkMeta {
+    int32_t expert_id;
+    int32_t start;
+    int32_t count;
+    int32_t pad;
+};
+
+struct FitqMoeTestWorkspace {
+    FitqMoeTestChunkMeta* chunks8 = nullptr;
+    int32_t* num_chunks8 = nullptr;
+    FitqMoeTestChunkMeta* chunks16 = nullptr;
+    int32_t* num_chunks16 = nullptr;
+    uint32_t* a8_q = nullptr;
+    float* a8_scale = nullptr;
+    float* inter_scale = nullptr;
+    float* slot_partial = nullptr;
+    int32_t* tok_to_slot = nullptr;
+};
+
+void get_fitq_moe_test_workspace(cudaStream_t stream, FitqMoeTestWorkspace* out);
+
 void launch_moe_fitq2_latent(
     const __nv_bfloat16* x_latent,
     const int32_t* topk_ids,

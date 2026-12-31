@@ -455,10 +455,12 @@ private:
                                 const DsaSharedPlan* d_dsa_plan = nullptr);
     void emit_trunk_dev_kernels_flash_tp(int num_lanes, int max_rows, int total_rows, bool long_ctx,
                                          const SmqaLaneBatch* d_smqa_batch,
-                                         const DsaSharedPlan8* d_dsa_plan8 = nullptr);
+                                         const DsaSharedPlan8* d_dsa_plan8 = nullptr,
+                                         DsaLaneSplitPlan* d_lane_split = nullptr);
     void emit_mtp_dev_kernels_flash_tp(int B_d, bool long_ctx, const SmqaLaneBatch* d_smqa_batch,
                                        bool use_pca = false,
-                                       const DsaSharedPlan8* d_dsa_plan8 = nullptr);
+                                       const DsaSharedPlan8* d_dsa_plan8 = nullptr,
+                                       DsaLaneSplitPlan* d_lane_split = nullptr);
     bool run_mtp_step_flash_graph(
         int B_d, int draft_depth, bool use_draft, bool all_greedy, bool long_ctx,
         bool skip_bcast_h, bool skip_bcast_tok, int active_props, int max_local_k,
@@ -788,6 +790,7 @@ private:
         int32_t* d_moe_uniq_sum               = nullptr; // [1] Round 4 Step 0 GPU unique-expert counter
         GdpRingLaneBatch* d_gdp_lane_batch    = nullptr; // [1] Round 4 P-B device-resident GDP batch desc
         SmqaLaneBatch*    d_smqa_lane_batch   = nullptr; // [7] MTP d0..3, trunk, catchup, B1 d4
+        DsaLaneSplitPlan* d_dsa_lane_split    = nullptr; // [7] same slot indices as d_smqa_lane_batch
         DsaSharedPlan*    d_dsa_shared_plan   = nullptr; // [5] Round 10 P1-C shared-prefix DSA plan
         int32_t* h_pin_pv_accepted            = nullptr; // pinned [max_slots]
         int32_t* h_pin_pv_next_tok            = nullptr; // pinned [max_slots]

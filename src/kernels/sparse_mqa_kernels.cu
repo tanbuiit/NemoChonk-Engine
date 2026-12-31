@@ -4239,6 +4239,35 @@ __global__ void dsa_indexer_score_lanes_dev_wide_kernel_cutlass(
 }
 
 
+__global__ void __launch_bounds__(32) dsa_lane_split_build_kernel(
+    const SmqaLaneBatch* __restrict__ batch,
+    DsaLaneSplitPlan* __restrict__ out,
+    int rank,
+    int topk,
+    int min_l,
+    int host_ok)
+{
+    if (out == nullptr) return;
+    __shared__ int s_ok;
+    if (threadIdx.x == 0) {
+        out->valid = 0;
+        s_ok = dsa_lane_split_validate_and_balance(batch, out, rank, topk, min_l, host_ok) ? 1 : 0;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && s_ok != 0) {
+        if (!dsa_lane_split_emit_rows(batch, out)) s_ok = 0;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && s_ok != 0) out->valid = 1;
+    __syncthreads();
+}
+
+__device__ __forceinline__ bool dsa_lane_split_skip(
+    const DsaLaneSplitPlan* plan, int lane) {
+    return plan != nullptr && plan->valid != 0 &&
+           ((plan->owner_mask >> lane) & 1u) != static_cast<uint32_t>(plan->rank);
+}
+
 // Flash 8-Head Cooperative K-Reuse Native FP8 TC Decode Indexer
 // Grid: dim3(ctas_per_lane, num_lanes), Block: 128 threads (4 warps)
 // Loads ALL R=1..8 query rows x 8 heads ONCE into s_Q[64][128] (8 KiB XOR-swizzled),
@@ -4250,11 +4279,13 @@ __global__ void __launch_bounds__(128, 2) dsa_indexer_score_lanes_dev_wide_h8_ke
     const SmqaLaneBatch* __restrict__ d_batch,
     int cache_layer_idx,
     float* __restrict__ scores,
-    int topk)
+    int topk,
+    const DsaLaneSplitPlan* d_lane_split)
 {
     const SmqaLaneBatch& batch = *d_batch;
     const int l = blockIdx.y;
     if (l >= batch.num_lanes) return;
+    if (dsa_lane_split_skip(d_lane_split, l)) return;
     const int R = batch.rows[l];
     if (R <= 0 || R > 8) return;
     const int start_pos = batch.start_pos[l];
@@ -5072,13 +5103,15 @@ __global__ void dsa_decode_hist11_kernel_cutlass(
     const float* __restrict__ scores,
     const SmqaLaneBatch* __restrict__ d_batch,
     uint32_t* __restrict__ stripe_hist, // [DEC_MAX_ROWS, DEC_STRIPES, DEC_HIST_BINS]
-    int topk)
+    int topk,
+    const DsaLaneSplitPlan* d_lane_split)
 {
     const SmqaLaneBatch& batch = *d_batch;
     int s = blockIdx.x;
     int t = blockIdx.y;
     int l = blockIdx.z;
     if (l >= batch.num_lanes || t >= batch.rows[l]) return;
+    if (dsa_lane_split_skip(d_lane_split, l)) return;
     int g_row = batch.row0[l] + t;
     int valid_len = batch.start_pos[l] + t + 1;
     if (valid_len <= topk) return;
@@ -5115,12 +5148,14 @@ __global__ void dsa_decode_reduce_hist_kernel_cutlass(
     uint32_t* __restrict__ out_cnt,
     uint32_t* __restrict__ cand_cnt,
     int32_t* __restrict__ topk_indices,
-    int topk)
+    int topk,
+    const DsaLaneSplitPlan* d_lane_split)
 {
     const SmqaLaneBatch& batch = *d_batch;
     int t = blockIdx.x;
     int l = blockIdx.y;
     if (l >= batch.num_lanes || t >= batch.rows[l]) return;
+    if (dsa_lane_split_skip(d_lane_split, l)) return;
     int g_row = batch.row0[l] + t;
     int valid_len = batch.start_pos[l] + t + 1;
 
@@ -5169,13 +5204,15 @@ __global__ void dsa_decode_collect_kernel_cutlass(
     uint32_t* __restrict__ cand_cnt,
     int32_t* __restrict__ topk_indices,
     DsaCand* __restrict__ dec_cand,
-    int topk)
+    int topk,
+    const DsaLaneSplitPlan* d_lane_split)
 {
     const SmqaLaneBatch& batch = *d_batch;
     int s = blockIdx.x;
     int t = blockIdx.y;
     int l = blockIdx.z;
     if (l >= batch.num_lanes || t >= batch.rows[l]) return;
+    if (dsa_lane_split_skip(d_lane_split, l)) return;
     int g_row = batch.row0[l] + t;
     uint32_t b_thresh = top11_thresh[g_row];
     if (b_thresh == 0xFFFFFFFFu) return;
@@ -5236,12 +5273,14 @@ __global__ void dsa_decode_finish_boundary_kernel_cutlass(
     const uint32_t* __restrict__ cand_cnt,
     const DsaCand* __restrict__ dec_cand,
     int32_t* __restrict__ topk_indices,
-    int topk)
+    int topk,
+    const DsaLaneSplitPlan* d_lane_split)
 {
     const SmqaLaneBatch& batch = *d_batch;
     int t = blockIdx.x;
     int l = blockIdx.y;
     if (l >= batch.num_lanes || t >= batch.rows[l]) return;
+    if (dsa_lane_split_skip(d_lane_split, l)) return;
     int g_row = batch.row0[l] + t;
     uint32_t b_thresh = top11_thresh[g_row];
     if (b_thresh == 0xFFFFFFFFu) return;
@@ -7954,6 +7993,20 @@ void launch_dsa_indexer_prep_and_cache_lanes_dev(
     }
 }
 
+void launch_dsa_lane_split_build(
+    const SmqaLaneBatch* d_batch,
+    DsaLaneSplitPlan* d_plan,
+    int rank,
+    int topk,
+    int min_l,
+    int host_ok,
+    cudaStream_t stream)
+{
+    if (d_plan == nullptr) return;
+    dsa_lane_split_build_kernel<<<1, 32, 0, stream>>>(
+        d_batch, d_plan, rank, topk, min_l, host_ok);
+}
+
 void launch_dsa_indexer_score_topk_lanes_dev(
     const uint8_t* q_fp8,
     const float* weights,
@@ -7967,24 +8020,49 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     int total_rows,
     const DsaSharedPlan* d_shared_plan,
     int dsa_n_heads,
-    const DsaSharedPlan8* d_shared_plan8)
+    const DsaSharedPlan8* d_shared_plan8,
+    DsaLaneSplitPlan* d_lane_split,
+    int lane_split_rank)
 {
-    if (num_lanes <= 0 || max_rows <= 0) return;
-    if (!long_ctx) {
-        dim3 g(max_rows, num_lanes);
-        fill_causal_indices_lanes_dev_kernel_cutlass<<<g, 256, 0, stream>>>(topk_indices, d_batch, topk);
-        return;
-    }
-
     static int s_decode_dsa_wide = -1;
     if (s_decode_dsa_wide < 0) {
         const char* e = std::getenv("NC_DECODE_DSA_WIDE");
         s_decode_dsa_wide = (e && std::atoi(e) == 0) ? 0 : 1;
     }
-    static const int s_dsa_shared_prefix = dsa_shared_prefix_enabled() ? 1 : 0;
+    static int s_dsa_shared_prefix = -1;
+    if (s_dsa_shared_prefix < 0) {
+        const char* e = std::getenv("NC_DSA_SHARED_PREFIX");
+        s_dsa_shared_prefix = (e && std::atoi(e) == 0) ? 0 : 1;
+    }
+    static const int s_dsa_lane_split_min_l = []() {
+        const char* e = std::getenv("NC_DECODE_DSA_SPLIT_MIN_L");
+        return e ? std::atoi(e) : 32768;
+    }();
 
-    int eff_rows = (total_rows > 0) ? total_rows : (num_lanes * max_rows);
-    bool can_wide = (dsa_n_heads == 4) && (s_decode_dsa_wide != 0) && (eff_rows <= DEC_MAX_ROWS) && (max_rows <= 4);
+    const int eff_rows = (total_rows > 0) ? total_rows : (num_lanes * max_rows);
+    const bool can_wide_h8 = (dsa_n_heads == 8) && (s_decode_dsa_wide != 0) &&
+                             (eff_rows <= DEC_MAX_ROWS) && (max_rows <= 8);
+    const bool split_host_ok = d_lane_split != nullptr && long_ctx &&
+        dsa_n_heads == 8 && topk == 2048 &&
+        (lane_split_rank == 0 || lane_split_rank == 1) &&
+        num_lanes >= 2 && num_lanes <= 8 && eff_rows >= 2 && eff_rows <= DEC_MAX_ROWS &&
+        max_rows >= 1 && max_rows <= 8 && s_decode_dsa_wide != 0 &&
+        can_wide_h8 && g_dsa_dec.ready;
+    if (d_lane_split != nullptr) {
+        launch_dsa_lane_split_build(
+            d_batch, d_lane_split, lane_split_rank, topk,
+            s_dsa_lane_split_min_l, split_host_ok ? 1 : 0, stream);
+    }
+
+    if (num_lanes <= 0 || max_rows <= 0) return;
+    if (!long_ctx) {
+        dim3 g(max_rows, num_lanes);
+        fill_causal_indices_lanes_dev_kernel<<<g, 256, 0, stream>>>(topk_indices, d_batch, topk);
+        return;
+    }
+
+    bool can_wide = (dsa_n_heads == 4) && (s_decode_dsa_wide != 0) &&
+                    (eff_rows <= DEC_MAX_ROWS) && (max_rows <= 4);
     if (can_wide && !g_dsa_dec.ready) {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
@@ -8000,7 +8078,8 @@ void launch_dsa_indexer_score_topk_lanes_dev(
         if (ctas_per_lane < 16) ctas_per_lane = 16;
         if (ctas_per_lane > 48) ctas_per_lane = 48;
         dim3 score_grid(ctas_per_lane, num_lanes);
-        if (s_dsa_shared_prefix != 0 && d_shared_plan != nullptr) {
+        const bool use_shared = !split_host_ok && s_dsa_shared_prefix != 0 && d_shared_plan != nullptr;
+        if (use_shared) {
             dsa_indexer_score_lanes_dev_shared_kernel_cutlass<<<score_grid, 128, 0, stream>>>(
                 q_fp8, weights, d_batch, d_shared_plan, cache_layer_idx, score_scratch, topk);
         } else {
@@ -8012,23 +8091,22 @@ void launch_dsa_indexer_score_topk_lanes_dev(
         dim3 sgrid(DEC_STRIPES, max_rows, num_lanes);
         dim3 rgrid(max_rows, num_lanes);
         dsa_decode_hist11_kernel_cutlass<<<sgrid, 256, 0, stream>>>(
-            score_scratch, d_batch, g_dsa_dec.stripe_hist, topk);
+            score_scratch, d_batch, g_dsa_dec.stripe_hist, topk, d_lane_split);
         dsa_decode_reduce_hist_kernel_cutlass<<<rgrid, 256, 0, stream>>>(
             d_batch, g_dsa_dec.stripe_hist, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
-            g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, topk);
+            g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, topk, d_lane_split);
         dsa_decode_collect_kernel_cutlass<<<sgrid, 256, 0, stream>>>(
             score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.out_cnt,
-            g_dsa_dec.cand_cnt, topk_indices, g_dsa_dec.dec_cand, topk);
+            g_dsa_dec.cand_cnt, topk_indices, g_dsa_dec.dec_cand, topk, d_lane_split);
         dsa_decode_finish_boundary_kernel_cutlass<<<rgrid, 256, 0, stream>>>(
             score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
-            g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk);
+            g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk, d_lane_split);
         return;
     }
 
     constexpr int WARPS = 8;
     dim3 score_grid(64, max_rows, num_lanes); // Fixed grid-stride (512 keys/wave) -> 100% CUDA Graph safe!
     if (dsa_n_heads == 8) {
-        const bool can_wide_h8 = (s_decode_dsa_wide != 0) && (eff_rows <= DEC_MAX_ROWS) && (max_rows <= 8);
         if (can_wide_h8 && !g_dsa_dec.ready) {
             cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
             if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
@@ -8045,12 +8123,13 @@ void launch_dsa_indexer_score_topk_lanes_dev(
             if (ctas_per_lane < 16) ctas_per_lane = 16;
             if (ctas_per_lane > 96) ctas_per_lane = 96;
             dim3 h8_grid(ctas_per_lane, num_lanes);
-            if (s_dsa_shared_prefix != 0 && d_shared_plan8 != nullptr) {
+            const bool use_shared8 = !split_host_ok && s_dsa_shared_prefix != 0 && d_shared_plan8 != nullptr;
+            if (use_shared8) {
                 dsa_indexer_score_lanes_dev_shared8_kernel<<<h8_grid, 128, 0, stream>>>(
                     q_fp8, weights, d_batch, d_shared_plan8, cache_layer_idx, score_scratch, topk);
             } else {
                 dsa_indexer_score_lanes_dev_wide_h8_kernel<<<h8_grid, 128, 0, stream>>>(
-                    q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk);
+                    q_fp8, weights, d_batch, cache_layer_idx, score_scratch, topk, d_lane_split);
             }
         } else {
             dsa_indexer_score_lanes_dev_kernel_cutlass<8><<<score_grid, WARPS * 32, 0, stream>>>(
@@ -8060,16 +8139,16 @@ void launch_dsa_indexer_score_topk_lanes_dev(
             dim3 sgrid(DEC_STRIPES, max_rows, num_lanes);
             dim3 rgrid(max_rows, num_lanes);
             dsa_decode_hist11_kernel_cutlass<<<sgrid, 256, 0, stream>>>(
-                score_scratch, d_batch, g_dsa_dec.stripe_hist, topk);
+                score_scratch, d_batch, g_dsa_dec.stripe_hist, topk, d_lane_split);
             dsa_decode_reduce_hist_kernel_cutlass<<<rgrid, 256, 0, stream>>>(
                 d_batch, g_dsa_dec.stripe_hist, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
-                g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, topk);
+                g_dsa_dec.out_cnt, g_dsa_dec.cand_cnt, topk_indices, topk, d_lane_split);
             dsa_decode_collect_kernel_cutlass<<<sgrid, 256, 0, stream>>>(
                 score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.out_cnt,
-                g_dsa_dec.cand_cnt, topk_indices, g_dsa_dec.dec_cand, topk);
+                g_dsa_dec.cand_cnt, topk_indices, g_dsa_dec.dec_cand, topk, d_lane_split);
             dsa_decode_finish_boundary_kernel_cutlass<<<rgrid, 256, 0, stream>>>(
                 score_scratch, d_batch, g_dsa_dec.top11_thresh, g_dsa_dec.gt_total,
-                g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk);
+                g_dsa_dec.cand_cnt, g_dsa_dec.dec_cand, topk_indices, topk, d_lane_split);
             return;
         }
     } else {

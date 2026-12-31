@@ -67,6 +67,7 @@ HOST_TESTS_GENERIC := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_ch
 HOST_TESTS_GENERIC += $(BUILD_DIR)/test_line_reader $(BUILD_DIR)/test_upload_cursor $(BUILD_DIR)/test_time_accounting $(BUILD_DIR)/test_json_constraint
 HOST_TESTS_GENERIC += $(BUILD_DIR)/test_cancel_queue $(BUILD_DIR)/test_cancel_boundary
 HOST_TESTS_GENERIC += $(BUILD_DIR)/test_dsa_shared
+HOST_TESTS_GENERIC += $(BUILD_DIR)/test_dsa_split
 HOST_TESTS := $(HOST_TESTS_GENERIC) $(BUILD_DIR)/test_async_ipc_cancel
 PY_TESTS    := tests/test_build_pca_head_fq6.py tests/test_metrics_accounting.py
 

@@ -18,6 +18,7 @@
 #include <numeric>
 #include <random>
 #include <signal.h>
+#include <string>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -16234,6 +16235,362 @@ static void test_fitq2_lmhead_m32(cudaStream_t stream, bool run_bench, bool chec
         free_fitq_w(W);
     }
 }
+float pca_bd58_median_ms(std::vector<float> samples) {
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size() / 2];
+}
+
+void test_pca_bd58(cudaStream_t stream, bool run_bench) {
+    std::printf("\n[PCA-BD58] Single-pass PCA-256 B_d=5..8 parity and cold-L2 benchmark\n");
+
+    const char* saved_env_ptr = std::getenv("NC_PCA_BATCH8");
+    const bool had_saved_env = (saved_env_ptr != nullptr);
+    const std::string saved_env = had_saved_env ? saved_env_ptr : "";
+
+    // Correctness: compare the actual legacy b0+=4 launcher (env=0) against
+    // the single-pass launcher (env=1), including exact rerank and pair pack.
+    {
+        constexpr int V_LOC = 4096;
+        constexpr int DIM = 256;
+        constexpr int RANK = 256;
+        constexpr int TILE = 512;
+        constexpr int MAX_B = 8;
+        constexpr int MAX_K = 64;
+        constexpr int NUM_TILES = V_LOC / TILE;
+        constexpr int TIED_ROWS[4] = {1, 67, 259, 511};
+        constexpr int ZERO_ROWS[4] = {0, 2, 3, 4};
+
+        PcaDraftHead pca{};
+        pca.enabled = true;
+        pca.vocab_size = 262144;
+        pca.vocab_local = V_LOC;
+        pca.vocab_row0 = 65536;
+        pca.tile_rows = TILE;
+        pca.dim = DIM;
+        pca.rank = RANK;
+
+        std::vector<__nv_bfloat16> h_h(static_cast<size_t>(MAX_B) * DIM);
+        std::vector<__nv_bfloat16> h_vr(static_cast<size_t>(RANK) * DIM);
+        std::vector<__nv_bfloat16> h_lm(static_cast<size_t>(V_LOC) * DIM);
+        std::vector<uint8_t> h_u(static_cast<size_t>(V_LOC) * RANK, 0);
+        std::vector<float> h_us(V_LOC, 1.0f);
+
+        // Positive projections make the four duplicated rows strictly outrank
+        // the exact zero-score ties for every lane.
+        for (int b = 0; b < MAX_B; ++b) {
+            for (int d = 0; d < DIM; ++d) {
+                h_h[static_cast<size_t>(b) * DIM + d] =
+                    __float2bfloat16(0.01f * static_cast<float>(1 + (b * 7 + d) % 13));
+            }
+        }
+        for (int r = 0; r < RANK; ++r) {
+            for (int d = 0; d < DIM; ++d) {
+                h_vr[static_cast<size_t>(r) * DIM + d] =
+                    __float2bfloat16(0.002f * static_cast<float>(1 + (r * 11 + d) % 17));
+            }
+        }
+        for (size_t i = 0; i < h_lm.size(); ++i) {
+            const int v = static_cast<int>((i * 17 + 3) % 19) - 9;
+            h_lm[i] = __float2bfloat16(0.01f * static_cast<float>(v));
+        }
+        for (int tile = 0; tile < NUM_TILES; ++tile) {
+            for (int k = 0; k < 4; ++k) {
+                const int row = tile * TILE + TIED_ROWS[k];
+                std::fill(h_u.begin() + static_cast<size_t>(row) * RANK,
+                          h_u.begin() + static_cast<size_t>(row + 1) * RANK,
+                          static_cast<uint8_t>(0x08));
+                h_us[row] = 2.0f;
+            }
+        }
+
+        std::vector<DraftLaneDesc> h_descs(MAX_B);
+        for (int b = 0; b < MAX_B; ++b) {
+            const bool greedy = (b % 3 == 1);
+            h_descs[b] = DraftLaneDesc{
+                greedy ? -1 : b,
+                b,
+                MAX_B - 1 - b,
+                b % 6,
+                greedy ? 0.0f : 0.8f + 0.1f * static_cast<float>(b),
+                0.0f,
+                greedy ? 1 : 0,
+                0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(b),
+                0xD1B54A32D192ED03ULL + static_cast<uint64_t>(b * 17)
+            };
+        }
+
+        __nv_bfloat16* d_h = nullptr;
+        float* d_proj = nullptr;
+        float* d_slgt = nullptr;
+        int32_t* d_sids = nullptr;
+        int32_t* d_cnts = nullptr;
+        int32_t* d_pslots = nullptr;
+        RdmaSparsePair* d_pairs = nullptr;
+        DraftLaneDesc* d_descs = nullptr;
+        LinearWeight lm{};
+        lm.N = V_LOC;
+        lm.K = DIM;
+        lm.mode = WeightQuantMode::BF16;
+
+        NC_CUDA_CHECK(cudaMalloc(&d_h, h_h.size() * sizeof(__nv_bfloat16)));
+        NC_CUDA_CHECK(cudaMalloc(&pca.V_r, h_vr.size() * sizeof(__nv_bfloat16)));
+        NC_CUDA_CHECK(cudaMalloc(&pca.U_r_fp8, h_u.size()));
+        NC_CUDA_CHECK(cudaMalloc(&pca.U_r_scale, h_us.size() * sizeof(float)));
+        NC_CUDA_CHECK(cudaMalloc(&lm.data, h_lm.size() * sizeof(__nv_bfloat16)));
+        NC_CUDA_CHECK(cudaMalloc(&d_proj, MAX_B * RANK * sizeof(float)));
+        NC_CUDA_CHECK(cudaMalloc(&d_sids, MAX_B * MAX_K * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMalloc(&d_slgt, MAX_B * MAX_K * sizeof(float)));
+        NC_CUDA_CHECK(cudaMalloc(&d_pairs, MAX_B * MAX_K * sizeof(RdmaSparsePair)));
+        NC_CUDA_CHECK(cudaMalloc(&d_cnts, MAX_B * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMalloc(&d_pslots, MAX_B * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMalloc(&d_descs, MAX_B * sizeof(DraftLaneDesc)));
+
+        NC_CUDA_CHECK(cudaMemcpy(d_h, h_h.data(), h_h.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(pca.V_r, h_vr.data(), h_vr.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(pca.U_r_fp8, h_u.data(), h_u.size(), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(pca.U_r_scale, h_us.data(), h_us.size() * sizeof(float), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(lm.data, h_lm.data(), h_lm.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(d_descs, h_descs.data(), h_descs.size() * sizeof(DraftLaneDesc), cudaMemcpyHostToDevice));
+
+        auto run_locked = [&](int B_d, int eff_K, bool single_pass,
+                              std::vector<float>& proj,
+                              std::vector<int32_t>& ids,
+                              std::vector<float>& logits,
+                              std::vector<RdmaSparsePair>& pairs,
+                              std::vector<int32_t>& cnts,
+                              std::vector<int32_t>& pslots) {
+            proj.resize(static_cast<size_t>(B_d) * RANK);
+            ids.resize(static_cast<size_t>(B_d) * eff_K);
+            logits.resize(static_cast<size_t>(B_d) * eff_K);
+            pairs.resize(static_cast<size_t>(B_d) * eff_K);
+            cnts.resize(B_d);
+            pslots.resize(B_d);
+
+            ::setenv("NC_PCA_BATCH8", single_pass ? "1" : "0", 1);
+            NC_CUDA_CHECK(cudaMemsetAsync(d_proj, 0xA5, proj.size() * sizeof(float), stream));
+            NC_CUDA_CHECK(cudaMemsetAsync(d_sids, 0xA5, ids.size() * sizeof(int32_t), stream));
+            NC_CUDA_CHECK(cudaMemsetAsync(d_slgt, 0xA5, logits.size() * sizeof(float), stream));
+            NC_CUDA_CHECK(cudaMemsetAsync(d_pairs, 0xA5, pairs.size() * sizeof(RdmaSparsePair), stream));
+            NC_CUDA_CHECK(cudaMemsetAsync(d_cnts, 0xA5, cnts.size() * sizeof(int32_t), stream));
+            NC_CUDA_CHECK(cudaMemsetAsync(d_pslots, 0xA5, pslots.size() * sizeof(int32_t), stream));
+            launch_pca_draft_dist_local(
+                d_h, B_d, pca, lm, d_descs, eff_K,
+                d_proj, d_sids, d_slgt, d_pairs, d_cnts, d_pslots, stream);
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            NC_CUDA_CHECK(cudaMemcpy(proj.data(), d_proj, proj.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(ids.data(), d_sids, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(logits.data(), d_slgt, logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(pairs.data(), d_pairs, pairs.size() * sizeof(RdmaSparsePair), cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(cnts.data(), d_cnts, cnts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(pslots.data(), d_pslots, pslots.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        };
+
+        for (bool strided : {false, true}) {
+            pca.strided_tiles = strided;
+            for (int top : {4, 8}) {
+                const int eff_K = NUM_TILES * top;
+                for (int B_d = 4; B_d <= 8; ++B_d) {
+                    std::vector<float> ref_proj, got_proj, ref_logits, got_logits;
+                    std::vector<int32_t> ref_ids, got_ids, ref_cnts, got_cnts, ref_pslots, got_pslots;
+                    std::vector<RdmaSparsePair> ref_pairs, got_pairs;
+                    run_locked(B_d, eff_K, false, ref_proj, ref_ids, ref_logits, ref_pairs, ref_cnts, ref_pslots);
+                    run_locked(B_d, eff_K, true, got_proj, got_ids, got_logits, got_pairs, got_cnts, got_pslots);
+
+                    int diffs = 0;
+                    for (size_t i = 0; i < ref_proj.size(); ++i) {
+                        if (std::memcmp(&ref_proj[i], &got_proj[i], sizeof(float)) != 0) ++diffs;
+                    }
+                    for (size_t i = 0; i < ref_ids.size(); ++i) {
+                        if (ref_ids[i] != got_ids[i]) ++diffs;
+                    }
+                    for (size_t i = 0; i < ref_logits.size(); ++i) {
+                        if (std::memcmp(&ref_logits[i], &got_logits[i], sizeof(float)) != 0) ++diffs;
+                    }
+                    for (size_t i = 0; i < ref_pairs.size(); ++i) {
+                        if (std::memcmp(&ref_pairs[i], &got_pairs[i], sizeof(RdmaSparsePair)) != 0) ++diffs;
+                    }
+                    for (int b = 0; b < B_d; ++b) {
+                        if (ref_cnts[b] != got_cnts[b] || ref_pslots[b] != got_pslots[b]) ++diffs;
+                    }
+
+                    // Prove that the parity case really exercised duplicate and
+                    // tied scores, and check physical-row tie order after mapping.
+                    for (int b = 0; b < B_d; ++b) {
+                        for (int tile = 0; tile < NUM_TILES; ++tile) {
+                            for (int k = 0; k < top; ++k) {
+                                const int row = (k < 4) ? TIED_ROWS[k] : ZERO_ROWS[k - 4];
+                                const int32_t expected = strided
+                                    ? row * NUM_TILES + tile
+                                    : tile * TILE + row;
+                                const int32_t actual = ref_ids[static_cast<size_t>(b) * eff_K + tile * top + k];
+                                if (actual != expected) ++diffs;
+                            }
+                        }
+                    }
+
+                    char name[128];
+                    std::snprintf(name, sizeof(name),
+                                  "PCA-BD58 B_d=%d TOP=%d strided=%d bit-exact ties",
+                                  B_d, top, strided ? 1 : 0);
+                    check_pass(name, diffs == 0, static_cast<double>(diffs), "bit_diffs");
+                }
+            }
+        }
+
+        cudaFree(d_h);
+        cudaFree(pca.V_r);
+        cudaFree(pca.U_r_fp8);
+        cudaFree(pca.U_r_scale);
+        cudaFree(lm.data);
+        cudaFree(d_proj);
+        cudaFree(d_sids);
+        cudaFree(d_slgt);
+        cudaFree(d_pairs);
+        cudaFree(d_cnts);
+        cudaFree(d_pslots);
+        cudaFree(d_descs);
+    }
+
+    if (run_bench) {
+        constexpr int V_LOC = 131072;
+        constexpr int DIM = 5632;
+        constexpr int RANK = 256;
+        constexpr int TILE = 512;
+        constexpr int MAX_B = 8;
+        constexpr int MAX_K = 2048;
+        constexpr int NUM_TILES = V_LOC / TILE;
+        constexpr size_t FLUSH_BYTES = 64ULL * 1024 * 1024;
+        constexpr int ITERS = 9;
+
+        PcaDraftHead pca{};
+        pca.enabled = true;
+        pca.vocab_size = 262144;
+        pca.vocab_local = V_LOC;
+        pca.vocab_row0 = 0;
+        pca.tile_rows = TILE;
+        pca.dim = DIM;
+        pca.rank = RANK;
+        pca.strided_tiles = true;
+
+        LinearWeight lm{};
+        lm.N = V_LOC;
+        lm.K = DIM;
+        lm.mode = WeightQuantMode::BF16;
+
+        __nv_bfloat16* d_h = nullptr;
+        float* d_proj = nullptr;
+        float* d_slgt = nullptr;
+        int32_t* d_sids = nullptr;
+        int32_t* d_cnts = nullptr;
+        int32_t* d_pslots = nullptr;
+        RdmaSparsePair* d_pairs = nullptr;
+        DraftLaneDesc* d_descs = nullptr;
+        uint8_t* d_flush = nullptr;
+
+        const size_t h_bytes = static_cast<size_t>(MAX_B) * DIM * sizeof(__nv_bfloat16);
+        const size_t vr_bytes = static_cast<size_t>(RANK) * DIM * sizeof(__nv_bfloat16);
+        const size_t u_bytes = static_cast<size_t>(V_LOC) * RANK;
+        const size_t us_bytes = static_cast<size_t>(V_LOC) * sizeof(float);
+        const size_t lm_bytes = static_cast<size_t>(V_LOC) * DIM * sizeof(__nv_bfloat16);
+        NC_CUDA_CHECK(cudaMalloc(&d_h, h_bytes));
+        NC_CUDA_CHECK(cudaMalloc(&pca.V_r, vr_bytes));
+        NC_CUDA_CHECK(cudaMalloc(&pca.U_r_fp8, u_bytes));
+        NC_CUDA_CHECK(cudaMalloc(&pca.U_r_scale, us_bytes));
+        NC_CUDA_CHECK(cudaMalloc(&lm.data, lm_bytes));
+        NC_CUDA_CHECK(cudaMalloc(&d_proj, MAX_B * RANK * sizeof(float)));
+        NC_CUDA_CHECK(cudaMalloc(&d_sids, MAX_B * MAX_K * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMalloc(&d_slgt, MAX_B * MAX_K * sizeof(float)));
+        NC_CUDA_CHECK(cudaMalloc(&d_pairs, MAX_B * MAX_K * sizeof(RdmaSparsePair)));
+        NC_CUDA_CHECK(cudaMalloc(&d_cnts, MAX_B * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMalloc(&d_pslots, MAX_B * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMalloc(&d_descs, MAX_B * sizeof(DraftLaneDesc)));
+        NC_CUDA_CHECK(cudaMalloc(&d_flush, FLUSH_BYTES));
+
+        // Finite nonzero data without multi-GiB host staging buffers.
+        NC_CUDA_CHECK(cudaMemsetAsync(d_h, 0x3F, h_bytes, stream));
+        NC_CUDA_CHECK(cudaMemsetAsync(pca.V_r, 0x3F, vr_bytes, stream));
+        NC_CUDA_CHECK(cudaMemsetAsync(pca.U_r_fp8, 0x08, u_bytes, stream));
+        NC_CUDA_CHECK(cudaMemsetAsync(pca.U_r_scale, 0x3F, us_bytes, stream));
+        NC_CUDA_CHECK(cudaMemsetAsync(lm.data, 0x3F, lm_bytes, stream));
+        std::vector<DraftLaneDesc> h_descs(MAX_B);
+        for (int b = 0; b < MAX_B; ++b) {
+            h_descs[b] = DraftLaneDesc{-1, b, b, 0, 0.0f, 0.0f, 1,
+                                       0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(b),
+                                       0xD1B54A32D192ED03ULL + static_cast<uint64_t>(b)};
+        }
+        NC_CUDA_CHECK(cudaMemcpyAsync(d_descs, h_descs.data(), h_descs.size() * sizeof(DraftLaneDesc),
+                                      cudaMemcpyHostToDevice, stream));
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        NC_CUDA_CHECK(cudaEventCreate(&ev0));
+        NC_CUDA_CHECK(cudaEventCreate(&ev1));
+        auto time_launch = [&](int B_d, int eff_K, bool single_pass, int iteration) {
+            ::setenv("NC_PCA_BATCH8", single_pass ? "1" : "0", 1);
+            NC_CUDA_CHECK(cudaMemsetAsync(d_flush, 0x40 + (iteration & 0x3F), FLUSH_BYTES, stream));
+            NC_CUDA_CHECK(cudaEventRecord(ev0, stream));
+            launch_pca_draft_dist_local(
+                d_h, B_d, pca, lm, d_descs, eff_K,
+                d_proj, d_sids, d_slgt, d_pairs, d_cnts, d_pslots, stream);
+            NC_CUDA_CHECK(cudaEventRecord(ev1, stream));
+            NC_CUDA_CHECK(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            NC_CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+            return ms;
+        };
+
+        std::printf("  [BENCH PCA-BD58] V_local=%d D=%d rank=%d, 64 MiB flush, median of %d\n",
+                    V_LOC, DIM, RANK, ITERS);
+        for (int top : {4, 8}) {
+            const int eff_K = NUM_TILES * top;
+            for (int B_d = 5; B_d <= 8; ++B_d) {
+                for (int mode = 0; mode < 2; ++mode) {
+                    ::setenv("NC_PCA_BATCH8", mode == 0 ? "0" : "1", 1);
+                    launch_pca_draft_dist_local(
+                        d_h, B_d, pca, lm, d_descs, eff_K,
+                        d_proj, d_sids, d_slgt, d_pairs, d_cnts, d_pslots, stream);
+                }
+                NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+                std::vector<float> legacy_samples(ITERS), single_samples(ITERS);
+                for (int it = 0; it < ITERS; ++it) {
+                    if ((it & 1) == 0) {
+                        legacy_samples[it] = time_launch(B_d, eff_K, false, it * 2);
+                        single_samples[it] = time_launch(B_d, eff_K, true, it * 2 + 1);
+                    } else {
+                        single_samples[it] = time_launch(B_d, eff_K, true, it * 2);
+                        legacy_samples[it] = time_launch(B_d, eff_K, false, it * 2 + 1);
+                    }
+                }
+                const float legacy_ms = pca_bd58_median_ms(legacy_samples);
+                const float single_ms = pca_bd58_median_ms(single_samples);
+                const float saved_ms = legacy_ms - single_ms;
+                std::printf("    B_d=%d TOP=%d legacy(b0+=4)=%.4f ms single=%.4f ms saved=%.4f ms (%.1f%%)\n",
+                            B_d, top, legacy_ms, single_ms, saved_ms,
+                            100.0f * saved_ms / legacy_ms);
+            }
+        }
+
+        NC_CUDA_CHECK(cudaEventDestroy(ev0));
+        NC_CUDA_CHECK(cudaEventDestroy(ev1));
+        cudaFree(d_h);
+        cudaFree(pca.V_r);
+        cudaFree(pca.U_r_fp8);
+        cudaFree(pca.U_r_scale);
+        cudaFree(lm.data);
+        cudaFree(d_proj);
+        cudaFree(d_sids);
+        cudaFree(d_slgt);
+        cudaFree(d_pairs);
+        cudaFree(d_cnts);
+        cudaFree(d_pslots);
+        cudaFree(d_descs);
+        cudaFree(d_flush);
+    }
+
+    if (had_saved_env) ::setenv("NC_PCA_BATCH8", saved_env.c_str(), 1);
+    else               ::unsetenv("NC_PCA_BATCH8");
+}
 
 int main(int argc, char** argv) {
     bool only_r6 = false;
@@ -16249,6 +16606,8 @@ int main(int argc, char** argv) {
     bool child_m8m16 = false;
     bool bench_requested = false;
     const char* m8m16_ref_path = nullptr;
+    bool only_pca_bd58 = false;
+    bool pca_bd58_bench = false;
     bool run_bench = true;
     int part = 0; // 0 = everything; 1/2/3 = disjoint thirds of the suite list (run in parallel on separate GPUs)
     for (int i = 1; i < argc; ++i) {
@@ -16260,13 +16619,14 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--only-63") only_63 = true;
         if (std::string(argv[i]) == "--only-lmhead-m32") only_lmhead_m32 = true;
         if (std::string(argv[i]) == "--lmhead-m32-fallback-child") lmhead_m32_fallback_child = true;
-        if (std::string(argv[i]) == "--bench") { bench_lmhead_m32 = true; run_bench = true; bench_requested = true; }
+        if (std::string(argv[i]) == "--bench") { bench_lmhead_m32 = true; run_bench = true; bench_requested = true; pca_bd58_bench = true; }
         if (std::string(argv[i]) == "--no-bench") run_bench = false;
         if (std::string(argv[i]) == "--only-moe-m8m16") only_m8m16 = true;
         if (std::string(argv[i]) == "--moe-m8m16-child" && i + 1 < argc) {
             child_m8m16 = true;
             m8m16_ref_path = argv[++i];
         }
+        if (std::string(argv[i]) == "--only-pca-bd58") only_pca_bd58 = true;
         if (std::string(argv[i]) == "--part" && i + 1 < argc) part = std::atoi(argv[i + 1]);
         if (std::string(argv[i]) == "--san") { only_r10 = true; run_bench = false; }
     }
@@ -16279,6 +16639,13 @@ int main(int argc, char** argv) {
     cublasLtHandle_t lt = nullptr;
     NC_CUDA_CHECK(cudaStreamCreate(&stream));
     cublasLtCreate(&lt);
+    if (only_pca_bd58) {
+        test_pca_bd58(stream, pca_bd58_bench);
+        cublasLtDestroy(lt);
+        cudaStreamDestroy(stream);
+        std::printf("\n=== Summary: %s (%d failures) ===\n", g_failed == 0 ? "ALL PASSED" : "FAILED", g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
     warmup_sparse_mqa_kernels();
 
     const bool p1 = (part == 0 || part == 1), p2 = (part == 0 || part == 2), p3 = (part == 0 || part == 3);
@@ -16380,6 +16747,7 @@ int main(int argc, char** argv) {
     run_fitq2_moe_m8m16_isolated(run_bench && bench_requested);
     test_fitq2_moe_w2_noatomic(stream);
     test_fitq2_lmhead_m32(stream, bench_lmhead_m32, true);
+    test_pca_bd58(stream, pca_bd58_bench);
     test_rdma_ar_wide_v2_exactness(stream);
     }
 

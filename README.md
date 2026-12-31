@@ -410,7 +410,7 @@ New-NetFirewallRule -DisplayName "NemoChonk 8888" -Direction Inbound -Protocol T
 | `MODEL_NAME` | `NemoChonk-Nano` | Exposed model ID in `/v1/models`, responses, and `/metrics` (CLI: `--model-name` or vLLM-style `--served-model-name`) |
 | `MAX_SEQ_LEN` / `MAX_SLOTS` | `524288` / `8` | Max context length & concurrent slots (override in `scripts/local.sh` or `.env`) |
 | `HOST` / `PORT` | `0.0.0.0` / `8888` | HTTP bind host & port (keyless by default); use `HOST=::` for an IPv6 wildcard bind |
-| `API_KEY` | *(unset)* | Optional opt-in Bearer token for `/v1/*` endpoints (keyless when unset) |
+| `API_KEY` | *(unset)* | Optional opt-in key for `/v1/*` endpoints, sent as `Authorization: Bearer` or `x-api-key` (keyless when unset) |
 | `NC_ALLOW_LOCAL_IMAGES` | `0` | Opt-in to allow local filesystem image paths in `image_url` |
 | `NC_ALLOW_REMOTE_IMAGES` | `1` | Allow fetching `http://`/`https://` URLs in `image_url` (`0` to disable) |
 | `NC_THINKING_BUDGET` | `0` | Most reasoning tokens a reply may think before `[/THINK]` is inserted and it answers (`0`: no limit). A request's `thinking_budget` field overrides it |

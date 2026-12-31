@@ -909,7 +909,7 @@ def make_handler(
         def _cors_headers(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key")
 
         def _client_gone(self) -> bool:
             """Whether the client closed its connection: readable with nothing to read."""
@@ -946,12 +946,15 @@ def make_handler(
             self.end_headers()
 
         def _check_auth(self) -> bool:
-            # Keyless 0.0.0.0:8888 by default; set API_KEY or NC_API_KEY to opt in to Bearer auth.
+            # Keyless 0.0.0.0:8888 by default; set API_KEY or NC_API_KEY to opt in to Bearer or x-api-key auth.
             expected = os.environ.get("API_KEY") or os.environ.get("NC_API_KEY") or ""
             if not expected:
                 return True
             hdr = self.headers.get("Authorization", "")
             if hdr.startswith("Bearer ") and hmac.compare_digest(hdr[7:], expected):
+                return True
+            # Anthropic's clients; as bytes, because compare_digest refuses text that is not ASCII
+            if hmac.compare_digest(self.headers.get("x-api-key", "").encode(), expected.encode()):
                 return True
             self._discard_body()
             self._send_json(401, {"error": "unauthorized"})

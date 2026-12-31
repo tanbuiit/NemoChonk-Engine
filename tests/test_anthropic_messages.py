@@ -290,5 +290,43 @@ class AnthropicMessagesTest(unittest.TestCase):
         self.assertEqual(json.loads(raw3)["type"], "error")
 
 
+class AnthropicKeyTest(unittest.TestCase):
+    """API_KEY set: Anthropic's clients send it as x-api-key. Needs no tekken.json: `messages: []` is refused with
+    400 once the key has passed."""
+
+    def request(self, method, headers=b""):
+        body = b'{"model": "m", "max_tokens": 1, "messages": []}'
+        request = b"%s /v1/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n%sContent-Length: %d\r\n\r\n" % (
+            method, headers, len(body))
+        reply = io.BytesIO()
+        sock = Mock()
+        sock.makefile.return_value = io.BytesIO(request + body)
+        sock.sendall.side_effect = reply.write
+        handler = make_handler(Mock(), Mock(), "test")
+        with patch.dict(os.environ, {"API_KEY": "right"}), patch.object(handler, "log_message"):
+            handler(sock, ("127.0.0.1", 1), None)
+        sock.makefile.return_value = io.BytesIO(reply.getvalue())
+        with HTTPResponse(sock) as resp:
+            resp.begin()
+            return resp
+
+    def test_x_api_key_is_accepted_beside_bearer(self):
+        for headers in (b"x-api-key: right\r\n", b"Authorization: Bearer right\r\n",
+                        b"x-api-key: right\r\nAuthorization: Bearer wrong\r\n",
+                        b"x-api-key: wrong\r\nAuthorization: Bearer right\r\n"):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.request(b"POST", headers).status, 400)
+
+    def test_without_the_key_it_is_401(self):
+        for headers in (b"", b"x-api-key: wrong\r\n", b"x-api-key: \xe9\r\n", b"Authorization: Bearer wrong\r\n",
+                        b"x-api-key: wrong\r\nAuthorization: Bearer wrong\r\n"):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.request(b"POST", headers).status, 401)
+
+    def test_browsers_may_send_x_api_key(self):
+        allowed = self.request(b"OPTIONS").getheader("Access-Control-Allow-Headers")
+        self.assertIn("x-api-key", allowed.split(", "))
+
+
 if __name__ == "__main__":
     unittest.main()

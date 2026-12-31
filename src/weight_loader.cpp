@@ -4,6 +4,7 @@
 #include "nc_weight_overlay.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <dirent.h>

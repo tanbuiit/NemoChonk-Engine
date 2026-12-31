@@ -8,11 +8,13 @@
 #include "nc_weights.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits.h>
 #include <numeric>
 #include <random>
 #include <signal.h>
@@ -15120,6 +15122,281 @@ static void test_round2_nano_opts(cudaStream_t stream) {
 }
 
 
+
+static void test_fitq2_lmhead_m32(cudaStream_t stream, bool run_bench, bool check_fallback) {
+    std::printf("\n[LM-head M32] Single-pass F32 FQ6 NM=3/4 decode (R=17..32)\n");
+    const char* lmhead_m32_env = std::getenv("NC_FITQ2_LMHEAD_M32");
+    const bool expect_m32 = !(lmhead_m32_env && std::atoi(lmhead_m32_env) == 0);
+    warmup_fitq_workspace();
+
+    auto make_fitq_w = [](int N, int K, std::mt19937& rng) -> LinearWeight {
+        LinearWeight W{};
+        W.N = N;
+        W.K = K;
+        W.mode = WeightQuantMode::FITQ2;
+        W.fitq_code = FitqCode::FQ6;
+        W.fitq_rot_out = 1; // No output WHT and no output-sign transform.
+        const size_t words = W.data_bytes() / sizeof(uint32_t);
+        NC_CUDA_CHECK(cudaMalloc(&W.data, W.data_bytes()));
+        constexpr size_t CHUNK_WORDS = 4ULL << 20;
+        std::vector<uint32_t> h_chunk(std::min(words, CHUNK_WORDS));
+        for (size_t off = 0; off < words; off += CHUNK_WORDS) {
+            const size_t n = std::min(CHUNK_WORDS, words - off);
+            for (size_t i = 0; i < n; ++i) h_chunk[i] = rng();
+            NC_CUDA_CHECK(cudaMemcpy(static_cast<uint32_t*>(W.data) + off, h_chunk.data(),
+                                     n * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        }
+
+        std::vector<float> h_sr(N);
+        std::uniform_real_distribution<float> sd(0.002f, 0.01f);
+        for (auto& v : h_sr) v = sd(rng);
+        std::vector<uint32_t> h_si(K / 32);
+        for (auto& v : h_si) v = rng();
+        NC_CUDA_CHECK(cudaMalloc(&W.fitq_s_row, static_cast<size_t>(N) * sizeof(float)));
+        NC_CUDA_CHECK(cudaMalloc(&W.fitq_sign_in, h_si.size() * sizeof(uint32_t)));
+        NC_CUDA_CHECK(cudaMemcpy(W.fitq_s_row, h_sr.data(), h_sr.size() * sizeof(float), cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(W.fitq_sign_in, h_si.data(), h_si.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        return W;
+    };
+    auto free_fitq_w = [](LinearWeight& W) {
+        if (W.data) cudaFree(W.data);
+        if (W.fitq_s_row) cudaFree(W.fitq_s_row);
+        if (W.fitq_sign_in) cudaFree(W.fitq_sign_in);
+        if (W.fitq_sign_out) cudaFree(W.fitq_sign_out);
+    };
+    auto float_bits = [](float v) -> uint32_t {
+        uint32_t bits = 0;
+        static_assert(sizeof(bits) == sizeof(v), "FP32 must be 32-bit");
+        std::memcpy(&bits, &v, sizeof(bits));
+        return bits;
+    };
+    auto row_argmax = [](const float* row, int N) {
+        int best = 0;
+        for (int n = 1; n < N; ++n) {
+            if (row[n] > row[best]) best = n; // Strict comparison preserves the lowest-index tie break.
+        }
+        return best;
+    };
+
+    // N=1024 selects NW=8; N=2048 selects the full-head NW=4 configuration. Explicit
+    // 16-row launches are the legacy reference even when the process default enables M32.
+    constexpr int K = 5632;
+    constexpr int MAX_R = 32;
+    for (int N : {1024, 2048}) {
+        std::mt19937 rng(44100 + N);
+        std::normal_distribution<float> nd(0.0f, 0.5f);
+        LinearWeight W = make_fitq_w(N, K, rng);
+        std::vector<__nv_bfloat16> h_x(static_cast<size_t>(MAX_R) * K);
+        for (auto& v : h_x) v = __float2bfloat16(nd(rng));
+        const size_t out_elems = static_cast<size_t>(MAX_R) * N;
+        __nv_bfloat16* d_x = nullptr;
+        float *d_legacy = nullptr, *d_m32 = nullptr;
+        NC_CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(__nv_bfloat16)));
+        NC_CUDA_CHECK(cudaMalloc(&d_legacy, out_elems * sizeof(float)));
+        NC_CUDA_CHECK(cudaMalloc(&d_m32, out_elems * sizeof(float)));
+        NC_CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+        auto launch_legacy = [&](int R) {
+            for (int m0 = 0; m0 < R; m0 += 16) {
+                const int mb = std::min(16, R - m0);
+                launch_fitq_linear_f32_out(d_x + static_cast<int64_t>(m0) * K, W,
+                                           d_legacy + static_cast<int64_t>(m0) * N, mb, stream);
+            }
+        };
+        auto launch_m32 = [&](int R) {
+            launch_fitq_linear_f32_out(d_x, W, d_m32, R, stream);
+        };
+
+        int bit_diffs = 0, argmax_diffs = 0, tail_diffs = 0;
+        double min_cos = 1.0;
+        std::vector<float> h_legacy(out_elems), h_m32(out_elems);
+        for (int R : {16, 17, 20, 24, 31, 32}) {
+            NC_CUDA_CHECK(cudaMemsetAsync(d_legacy, 0xA5, out_elems * sizeof(float), stream));
+            NC_CUDA_CHECK(cudaMemsetAsync(d_m32, 0xA5, out_elems * sizeof(float), stream));
+            launch_legacy(R);
+            launch_m32(R);
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            NC_CUDA_CHECK(cudaMemcpy(h_legacy.data(), d_legacy, out_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(h_m32.data(), d_m32, out_elems * sizeof(float), cudaMemcpyDeviceToHost));
+
+            const size_t active_elems = static_cast<size_t>(R) * N;
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0; i < active_elems; ++i) {
+                if (float_bits(h_legacy[i]) != float_bits(h_m32[i])) ++bit_diffs;
+                const double a = h_legacy[i], b = h_m32[i];
+                dot += a * b;
+                na += a * a;
+                nb += b * b;
+            }
+            min_cos = std::min(min_cos, dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30));
+            for (int r = 0; r < R; ++r) {
+                const float* legacy_row = h_legacy.data() + static_cast<size_t>(r) * N;
+                const float* m32_row = h_m32.data() + static_cast<size_t>(r) * N;
+                if (row_argmax(legacy_row, N) != row_argmax(m32_row, N)) ++argmax_diffs;
+            }
+            for (size_t i = active_elems; i < out_elems; ++i) {
+                if (float_bits(h_legacy[i]) != 0xA5A5A5A5u || float_bits(h_m32[i]) != 0xA5A5A5A5u) ++tail_diffs;
+            }
+        }
+        std::printf("    N=%d: min_cos=%.9f bit_diffs=%d argmax_diffs=%d tail_diffs=%d\n",
+                    N, min_cos, bit_diffs, argmax_diffs, tail_diffs);
+        char name[128];
+        std::snprintf(name, sizeof(name), "LM-head M32 FQ6 exact parity N=%d R=16/17/20/24/31/32", N);
+        check_pass(name, bit_diffs == 0 && argmax_diffs == 0 && tail_diffs == 0 && min_cos >= 0.999999,
+                   min_cos, "min_cos");
+
+        // R=17 captures quantize+GEMM once with M32 (2 nodes), versus two complete
+        // quantize+GEMM chunks with the legacy row_step=16 path (4 nodes).
+        cudaGraph_t graph = nullptr;
+        NC_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        launch_m32(17);
+        NC_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        size_t num_nodes = 0;
+        NC_CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &num_nodes));
+        cudaGraphDestroy(graph);
+        const size_t expected_nodes = expect_m32 ? 2 : 4;
+        char graph_name[128];
+        std::snprintf(graph_name, sizeof(graph_name), "LM-head M32 R=17 launch count N=%d env=%d", N, expect_m32 ? 1 : 0);
+        check_pass(graph_name, num_nodes == expected_nodes, static_cast<double>(num_nodes), "nodes");
+
+        // Zero row scales make every logit a signed zero. Both paths must remain bit-exact,
+        // and lowest-index argmax must resolve the full-vocabulary tie to token zero.
+        NC_CUDA_CHECK(cudaMemsetAsync(W.fitq_s_row, 0, static_cast<size_t>(N) * sizeof(float), stream));
+        launch_legacy(MAX_R);
+        launch_m32(MAX_R);
+        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+        const size_t tie_elems = static_cast<size_t>(MAX_R) * N;
+        NC_CUDA_CHECK(cudaMemcpy(h_legacy.data(), d_legacy, tie_elems * sizeof(float), cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(h_m32.data(), d_m32, tie_elems * sizeof(float), cudaMemcpyDeviceToHost));
+        int tie_diffs = 0;
+        bool tie_ok = true;
+        for (size_t i = 0; i < tie_elems; ++i) {
+            if (float_bits(h_legacy[i]) != float_bits(h_m32[i])) ++tie_diffs;
+            if (h_legacy[i] != 0.0f || h_m32[i] != 0.0f) tie_ok = false;
+        }
+        for (int r = 0; r < MAX_R; ++r) {
+            const float* legacy_row = h_legacy.data() + static_cast<size_t>(r) * N;
+            const float* m32_row = h_m32.data() + static_cast<size_t>(r) * N;
+            if (row_argmax(legacy_row, N) != 0 || row_argmax(m32_row, N) != 0) tie_ok = false;
+        }
+        check_pass("LM-head M32 all-logit argmax ties (lowest ID)", tie_ok && tie_diffs == 0,
+                   static_cast<double>(tie_diffs), "bit_diffs");
+
+        cudaFree(d_x);
+        cudaFree(d_legacy);
+        cudaFree(d_m32);
+        free_fitq_w(W);
+    }
+
+    if (check_fallback) {
+        char exe_path[PATH_MAX];
+        const ssize_t path_len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+        bool fallback_ok = path_len > 0 && path_len < static_cast<ssize_t>(sizeof(exe_path) - 1);
+        if (fallback_ok) {
+            exe_path[path_len] = '\0';
+            const pid_t pid = fork();
+            if (pid == 0) {
+                if (setenv("NC_FITQ2_LMHEAD_M32", "0", 1) != 0) _exit(126);
+                execl(exe_path, exe_path, "--only-lmhead-m32", "--lmhead-m32-fallback-child",
+                      static_cast<char*>(nullptr));
+                _exit(127);
+            }
+            if (pid < 0) {
+                fallback_ok = false;
+            } else {
+                int status = 0;
+                pid_t waited = -1;
+                do {
+                    waited = waitpid(pid, &status, 0);
+                } while (waited < 0 && errno == EINTR);
+                if (waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) fallback_ok = false;
+            }
+        }
+        check_pass("LM-head M32 NC_FITQ2_LMHEAD_M32=0 fork/exec fallback",
+                   fallback_ok, fallback_ok ? 0.0 : 1.0, "err");
+    }
+
+    if (run_bench) {
+        constexpr int N = 131072;
+        constexpr size_t FLUSH_BYTES = 64ULL << 20;
+        constexpr int ITERS = 5;
+        std::mt19937 rng(44200);
+        std::normal_distribution<float> nd(0.0f, 0.5f);
+        LinearWeight W = make_fitq_w(N, K, rng);
+        std::vector<__nv_bfloat16> h_x(static_cast<size_t>(MAX_R) * K);
+        for (auto& v : h_x) v = __float2bfloat16(nd(rng));
+        const size_t out_elems = static_cast<size_t>(MAX_R) * N;
+        __nv_bfloat16* d_x = nullptr;
+        float *d_legacy = nullptr, *d_m32 = nullptr;
+        uint8_t* d_flush = nullptr;
+        NC_CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(__nv_bfloat16)));
+        NC_CUDA_CHECK(cudaMalloc(&d_legacy, out_elems * sizeof(float)));
+        NC_CUDA_CHECK(cudaMalloc(&d_m32, out_elems * sizeof(float)));
+        NC_CUDA_CHECK(cudaMalloc(&d_flush, FLUSH_BYTES));
+        NC_CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+        auto launch_legacy = [&](int R) {
+            for (int m0 = 0; m0 < R; m0 += 16) {
+                const int mb = std::min(16, R - m0);
+                launch_fitq_linear_f32_out(d_x + static_cast<int64_t>(m0) * K, W,
+                                           d_legacy + static_cast<int64_t>(m0) * N, mb, stream);
+            }
+        };
+        auto launch_m32 = [&](int R) {
+            launch_fitq_linear_f32_out(d_x, W, d_m32, R, stream);
+        };
+        cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+        NC_CUDA_CHECK(cudaEventCreate(&ev_start));
+        NC_CUDA_CHECK(cudaEventCreate(&ev_stop));
+        auto time_one = [&](auto&& launch, int R, int tag) {
+            NC_CUDA_CHECK(cudaMemsetAsync(d_flush, tag & 255, FLUSH_BYTES, stream));
+            NC_CUDA_CHECK(cudaEventRecord(ev_start, stream));
+            launch(R);
+            NC_CUDA_CHECK(cudaEventRecord(ev_stop, stream));
+            NC_CUDA_CHECK(cudaEventSynchronize(ev_stop));
+            float ms = 0.0f;
+            NC_CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
+            return ms;
+        };
+        auto median = [](std::vector<float> values) {
+            std::sort(values.begin(), values.end());
+            return values[values.size() / 2];
+        };
+
+        std::printf("  [LM-head M32 bench] N=%d K=%d FQ6, cold-L2 median of %d (64 MiB flush):\n",
+                    N, K, ITERS);
+        for (int R : {16, 17, 20, 24, 31, 32}) {
+            launch_legacy(R);
+            launch_m32(R);
+            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<float> legacy_samples, m32_samples;
+            legacy_samples.reserve(ITERS);
+            m32_samples.reserve(ITERS);
+            for (int it = 0; it < ITERS; ++it) {
+                if ((it & 1) == 0) {
+                    legacy_samples.push_back(time_one(launch_legacy, R, 2 * it));
+                    m32_samples.push_back(time_one(launch_m32, R, 2 * it + 1));
+                } else {
+                    m32_samples.push_back(time_one(launch_m32, R, 2 * it));
+                    legacy_samples.push_back(time_one(launch_legacy, R, 2 * it + 1));
+                }
+            }
+            const float legacy_ms = median(legacy_samples);
+            const float m32_ms = median(m32_samples);
+            const int nm = (R <= 16) ? 2 : ((R <= 24) ? 3 : 4);
+            std::printf("    R=%2d: row_step=16 %8.4f ms  NM=%d %8.4f ms  speedup=%6.3fx\n",
+                        R, legacy_ms, nm, m32_ms, legacy_ms / m32_ms);
+        }
+        cudaEventDestroy(ev_start);
+        cudaEventDestroy(ev_stop);
+        cudaFree(d_x);
+        cudaFree(d_legacy);
+        cudaFree(d_m32);
+        cudaFree(d_flush);
+        free_fitq_w(W);
+    }
+}
+
 int main(int argc, char** argv) {
     bool only_r6 = false;
     bool only_r7 = false;
@@ -15127,6 +15404,9 @@ int main(int argc, char** argv) {
     bool only_r9 = false;
     bool only_r10 = false;
     bool only_63 = false;
+    bool only_lmhead_m32 = false;
+    bool lmhead_m32_fallback_child = false;
+    bool bench_lmhead_m32 = false;
     bool run_bench = true;
     int part = 0; // 0 = everything; 1/2/3 = disjoint thirds of the suite list (run in parallel on separate GPUs)
     for (int i = 1; i < argc; ++i) {
@@ -15136,6 +15416,9 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--only-r9") only_r9 = true;
         if (std::string(argv[i]) == "--only-r10") only_r10 = true;
         if (std::string(argv[i]) == "--only-63") only_63 = true;
+        if (std::string(argv[i]) == "--only-lmhead-m32") only_lmhead_m32 = true;
+        if (std::string(argv[i]) == "--lmhead-m32-fallback-child") lmhead_m32_fallback_child = true;
+        if (std::string(argv[i]) == "--bench") bench_lmhead_m32 = true;
         if (std::string(argv[i]) == "--part" && i + 1 < argc) part = std::atoi(argv[i + 1]);
         if (std::string(argv[i]) == "--san") { only_r10 = true; run_bench = false; }
     }
@@ -15152,6 +15435,13 @@ int main(int argc, char** argv) {
     const bool p1 = (part == 0 || part == 1), p2 = (part == 0 || part == 2), p3 = (part == 0 || part == 3);
     if (only_63) {
         test_rdma_ar_wide_v2_exactness(stream);
+        cublasLtDestroy(lt);
+        cudaStreamDestroy(stream);
+        std::printf("\n=== Summary: %s (%d failures) ===\n", g_failed == 0 ? "ALL PASSED" : "FAILED", g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
+    if (only_lmhead_m32) {
+        test_fitq2_lmhead_m32(stream, bench_lmhead_m32, !lmhead_m32_fallback_child);
         cublasLtDestroy(lt);
         cudaStreamDestroy(stream);
         std::printf("\n=== Summary: %s (%d failures) ===\n", g_failed == 0 ? "ALL PASSED" : "FAILED", g_failed);
@@ -15226,6 +15516,7 @@ int main(int argc, char** argv) {
     test_fitq2_round26_kernels(stream);
     test_fitq2_round27_kernels(stream);
     test_fitq2_moe_w2_noatomic(stream);
+    test_fitq2_lmhead_m32(stream, bench_lmhead_m32, true);
     test_rdma_ar_wide_v2_exactness(stream);
     }
 

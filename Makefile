@@ -66,6 +66,7 @@ TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
 HOST_TESTS_GENERIC := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay
 HOST_TESTS_GENERIC += $(BUILD_DIR)/test_line_reader $(BUILD_DIR)/test_upload_cursor $(BUILD_DIR)/test_time_accounting $(BUILD_DIR)/test_json_constraint
 HOST_TESTS_GENERIC += $(BUILD_DIR)/test_cancel_queue $(BUILD_DIR)/test_cancel_boundary
+HOST_TESTS_GENERIC += $(BUILD_DIR)/test_dsa_shared
 HOST_TESTS := $(HOST_TESTS_GENERIC) $(BUILD_DIR)/test_async_ipc_cancel
 PY_TESTS    := tests/test_build_pca_head_fq6.py tests/test_metrics_accounting.py
 

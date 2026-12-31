@@ -8057,7 +8057,7 @@ void launch_dsa_indexer_score_topk_lanes_dev(
     if (num_lanes <= 0 || max_rows <= 0) return;
     if (!long_ctx) {
         dim3 g(max_rows, num_lanes);
-        fill_causal_indices_lanes_dev_kernel<<<g, 256, 0, stream>>>(topk_indices, d_batch, topk);
+        fill_causal_indices_lanes_dev_kernel_cutlass<<<g, 256, 0, stream>>>(topk_indices, d_batch, topk);
         return;
     }
 

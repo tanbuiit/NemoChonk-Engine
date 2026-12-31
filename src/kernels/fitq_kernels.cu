@@ -8818,26 +8818,26 @@ void dispatch_a8_imma_linear(
     } else if constexpr (F32_OUT) {
         if (M <= 16 || !fitq_lmhead_m32_enabled()) {
             if (use_nw8) {
-                fitq_a8_imma_splitk_kernel<CODE, 8, 2, F32_OUT, ACCUM_Y><<<grid, 256, 0, stream>>>(
+                fitq_a8_imma_splitk_kernel_cutlass<CODE, 8, 2, F32_OUT, ACCUM_Y><<<grid, 256, 0, stream>>>(
                     A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
             } else {
-                fitq_a8_imma_splitk_kernel<CODE, 4, 2, F32_OUT, ACCUM_Y><<<grid, 128, 0, stream>>>(
+                fitq_a8_imma_splitk_kernel_cutlass<CODE, 4, 2, F32_OUT, ACCUM_Y><<<grid, 128, 0, stream>>>(
                     A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
             }
         } else if (M <= 24) {
             if (use_nw8) {
-                fitq_a8_imma_splitk_kernel<CODE, 8, 3, F32_OUT, ACCUM_Y><<<grid, 256, 0, stream>>>(
+                fitq_a8_imma_splitk_kernel_cutlass<CODE, 8, 3, F32_OUT, ACCUM_Y><<<grid, 256, 0, stream>>>(
                     A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
             } else {
-                fitq_a8_imma_splitk_kernel<CODE, 4, 3, F32_OUT, ACCUM_Y><<<grid, 128, 0, stream>>>(
+                fitq_a8_imma_splitk_kernel_cutlass<CODE, 4, 3, F32_OUT, ACCUM_Y><<<grid, 128, 0, stream>>>(
                     A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
             }
         } else {
             if (use_nw8) {
-                fitq_a8_imma_splitk_kernel<CODE, 8, 4, F32_OUT, ACCUM_Y><<<grid, 256, 0, stream>>>(
+                fitq_a8_imma_splitk_kernel_cutlass<CODE, 8, 4, F32_OUT, ACCUM_Y><<<grid, 256, 0, stream>>>(
                     A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
             } else {
-                fitq_a8_imma_splitk_kernel<CODE, 4, 4, F32_OUT, ACCUM_Y><<<grid, 128, 0, stream>>>(
+                fitq_a8_imma_splitk_kernel_cutlass<CODE, 4, 4, F32_OUT, ACCUM_Y><<<grid, 128, 0, stream>>>(
                     A_q, A_scale, A_sum, st, W.fitq_s_row, Z_out, M, W.N, W.K);
             }
         }

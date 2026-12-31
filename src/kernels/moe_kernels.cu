@@ -7208,37 +7208,37 @@ bool alloc_moe_deterministic_workspace(
         owned_pbuf = new GpuPrefillBucketBuf();
         owned_pbuf->ensure(max_prefill_slots);
         // Set kernel dynamic SMEM / carveout attributes once outside CUDA graph capture.
-        cudaFuncSetAttribute(moe_grouped_mxfp4_w1_dedup_flash1536_kernel<16>,
+        cudaFuncSetAttribute(moe_grouped_mxfp4_w1_dedup_flash1536_kernel_cutlass<16>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
-        cudaFuncSetAttribute(moe_grouped_mxfp4_w1_dedup_flash1536_kernel<16>,
+        cudaFuncSetAttribute(moe_grouped_mxfp4_w1_dedup_flash1536_kernel_cutlass<16>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel<64, 128, 8, true>,
+        cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel_cutlass<64, 128, 8, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel<64, 128, 8, false>,
+        cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel_cutlass<64, 128, 8, false>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel<32, 128, 8, true>,
+        cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel_cutlass<32, 128, 8, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel<32, 128, 8, false>,
+        cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel_cutlass<32, 128, 8, false>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(moe_mxfp4_qmma_kernel<64, 128, 8, true>,
+        cudaFuncSetAttribute(moe_mxfp4_qmma_kernel_cutlass<64, 128, 8, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(moe_mxfp4_qmma_kernel<64, 128, 8, false>,
+        cudaFuncSetAttribute(moe_mxfp4_qmma_kernel_cutlass<64, 128, 8, false>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(moe_mxfp4_qmma_kernel<96, 128, 8, true>,
+        cudaFuncSetAttribute(moe_mxfp4_qmma_kernel_cutlass<96, 128, 8, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(moe_mxfp4_qmma_kernel<96, 128, 8, false>,
+        cudaFuncSetAttribute(moe_mxfp4_qmma_kernel_cutlass<96, 128, 8, false>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<64, 128, 8, true>,
+        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel_cutlass<64, 128, 8, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<64, 128, 8, false>,
+        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel_cutlass<64, 128, 8, false>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<80, 128, 8, true>,
+        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel_cutlass<80, 128, 8, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<80, 128, 8, false>,
+        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel_cutlass<80, 128, 8, false>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<96, 128, 8, true>,
+        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel_cutlass<96, 128, 8, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<96, 128, 8, false>,
+        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel_cutlass<96, 128, 8, false>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     } catch (...) {
         if (owned_pbuf)  { owned_pbuf->release();  delete owned_pbuf; }

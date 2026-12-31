@@ -94,6 +94,8 @@ struct EngineMetricsSnapshot {
     uint64_t active_cancel_removed   = 0;
     uint64_t admission_rechecks      = 0;
     uint64_t admission_rejected      = 0;
+    bool deterministic               = false;
+    bool prefix_cache                = true;
 };
 
 struct SpecLane {
@@ -581,6 +583,8 @@ private:
     VisionConfig vision_cfg_{};
     std::vector<SequenceState> slots_;
     bool paged_kv_enabled_ = false;
+    bool deterministic_    = false;
+    bool use_prefix_cache_ = true;
     KvPagePool kv_pool_;
     std::vector<PrefixCheckpoint> global_prefixes_;
     std::vector<int> prefix_pin_counts_;
@@ -859,6 +863,7 @@ private:
         int            vision_embed_cap    = 0;
         int*           vision_img_idx_buf  = nullptr; // [vision_img_idx_cap]
         int            vision_img_idx_cap  = 0;
+        MoeDeterministicWorkspace moe_det_ws{};
         std::vector<void*> allocs;
         std::vector<void*> host_allocs;
         size_t total_bytes           = 0;

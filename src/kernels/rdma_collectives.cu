@@ -1800,16 +1800,21 @@ __global__ void __launch_bounds__(256) rdma_dist_draft_allgather_kernel_cutlass(
     __shared__ uint32_t s_off[32];
     __shared__ uint32_t s_tot_pairs;
 
+    constexpr uint32_t RDMA_DRAFT_OVF_BIT = 0x80000000u;
+    constexpr uint32_t RDMA_DRAFT_CNT_MSK = 0x7FFFFFFFu;
+
     if (threadIdx.x == 0) {
         uint32_t* hdr_out = reinterpret_cast<uint32_t*>(ch.src[slot][ch.rank]);
         uint32_t acc = 0u;
         for (int b = 0; b < B_d; ++b) {
-            int32_t c = local_cnts[b];
+            uint32_t raw_u = static_cast<uint32_t>(local_cnts[b]);
+            bool ovf = (raw_u & RDMA_DRAFT_OVF_BIT) != 0u;
+            int32_t c = ovf ? 0 : static_cast<int32_t>(raw_u & RDMA_DRAFT_CNT_MSK);
             if (c < 0) c = 0;
-            if (c > max_local_k) c = max_local_k;
+            if (c > max_local_k) { c = 0; ovf = true; }
             s_cnt[b]   = static_cast<uint32_t>(c);
             s_off[b]   = acc;
-            hdr_out[b] = static_cast<uint32_t>(c);
+            hdr_out[b] = static_cast<uint32_t>(c) | (ovf ? RDMA_DRAFT_OVF_BIT : 0u);
             acc += static_cast<uint32_t>(c);
         }
         s_tot_pairs = acc;
@@ -1831,14 +1836,19 @@ __global__ void __launch_bounds__(256) rdma_dist_draft_allgather_kernel_cutlass(
     rdma_wait_all(ch, s, false);
 
     // Deterministic rank 0..world-1 merge into SparseDraftArena (100% identical on all 4 ranks!)
+    // Preserves rank-local or global overflow via RDMA_DRAFT_OVF_BIT -> sentinel arena_counts[pslot] = -1.
     __shared__ uint32_t s_rk_cnt[RDMA_MAX_RANKS][32];
     __shared__ uint32_t s_rk_off[RDMA_MAX_RANKS][32];
+    __shared__ uint8_t  s_row_ovf[32];
     if (threadIdx.x == 0) {
+        for (int b = 0; b < B_d; ++b) s_row_ovf[b] = 0;
         for (int k = 0; k < ch.world; ++k) {
             const uint32_t* h_k = reinterpret_cast<const uint32_t*>(ch.src[slot][k]);
             uint32_t acc = 0u;
             for (int b = 0; b < B_d; ++b) {
-                uint32_t c = (k == ch.rank) ? h_k[b] : rdma_ld_cv32b(h_k + b);
+                uint32_t raw_h = (k == ch.rank) ? h_k[b] : rdma_ld_cv32b(h_k + b);
+                if ((raw_h & RDMA_DRAFT_OVF_BIT) != 0u) s_row_ovf[b] = 1;
+                uint32_t c = raw_h & RDMA_DRAFT_CNT_MSK;
                 s_rk_cnt[k][b] = c;
                 s_rk_off[k][b] = acc;
                 acc += c;
@@ -1850,6 +1860,10 @@ __global__ void __launch_bounds__(256) rdma_dist_draft_allgather_kernel_cutlass(
     for (int b = 0; b < B_d; ++b) {
         int32_t pslot = row_prop_slots[b];
         if (pslot < 0) continue;
+        if (s_row_ovf[b]) {
+            if (threadIdx.x == 0) arena_counts[pslot] = -1; // Overflow sentinel -> deterministic zero-spec replay
+            continue;
+        }
         int32_t* dst_ids = arena_ids   + static_cast<size_t>(pslot) * sparse_max_k;
         double*  dst_lgt = arena_probs + static_cast<size_t>(pslot) * sparse_max_k;
 
@@ -1872,8 +1886,11 @@ __global__ void __launch_bounds__(256) rdma_dist_draft_allgather_kernel_cutlass(
             base_out += c;
         }
         if (threadIdx.x == 0) {
-            uint32_t clamped = (base_out < static_cast<uint32_t>(sparse_max_k)) ? base_out : static_cast<uint32_t>(sparse_max_k);
-            arena_counts[pslot] = static_cast<int32_t>(clamped);
+            if (base_out > static_cast<uint32_t>(sparse_max_k)) {
+                arena_counts[pslot] = -1; // Global overflow sentinel -> deterministic zero-spec replay
+            } else {
+                arena_counts[pslot] = static_cast<int32_t>(base_out);
+            }
         }
     }
 

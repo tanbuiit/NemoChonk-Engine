@@ -570,6 +570,8 @@ void run_unix_socket_server(nc::NemoChonkEngine& engine, const std::string& sock
                        << ",\"ipc_err_events\":" << async_writer.err_events()
                        << ",\"ipc_rdhup_events\":" << async_writer.rdhup_events()
                        << ",\"ipc_dead_marked\":" << async_writer.dead_marked()
+                       << ",\"deterministic\":" << (m.deterministic ? "true" : "false")
+                       << ",\"prefix_cache\":" << (m.prefix_cache ? "true" : "false")
                        << "}\n";
                     send_all(cli, os.str());
                     close(cli);
@@ -738,6 +740,8 @@ void print_usage(const char* prog) {
         "  --slots <N>             Max concurrent sequence slots (default: 4)\n"
         "  --mtp <0..3>            MTP speculative tokens per cycle (default: 3)\n"
         "  --no-overlap            Disable dual-stream Shortcut MoE overlap\n"
+        "  --deterministic         Opt-in fixed-order MoE W2 & MTP draft reductions (or NC_DETERMINISTIC=1;\n"
+        "                          defaults prefix cache OFF unless NC_PREFIX_CACHE=1 is explicitly set)\n"
         "  --serve-socket <path>   Run persistent Unix-domain NDJSON IPC daemon (rank 0)\n"
         "  --prompt-ids <csv>      Run single CLI generation from comma-separated token IDs\n"
         "  --bench [prompt_len]    Run synthetic prefill + decode + MTP throughput benchmark\n"
@@ -762,6 +766,20 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("NC_TP_RANK"))        rt.tp_rank        = std::atoi(e);
     if (const char* e = std::getenv("NC_TP_MASTER"))      rt.tp_master      = e;
     if (const char* e = std::getenv("NC_TP_MASTER_PORT")) rt.tp_master_port = std::atoi(e);
+    {
+        bool env_det_present = false, env_det_val = false;
+        std::string env_err;
+        if (!nc::parse_strict_bool_env("NC_DETERMINISTIC", &env_det_present, &env_det_val, &env_err)) {
+            std::fprintf(stderr, "[main] Error: %s\n", env_err.c_str());
+            return 1;
+        }
+        if (env_det_present) rt.deterministic = env_det_val;
+        bool env_pfx_present = false, env_pfx_val = false;
+        if (!nc::parse_strict_bool_env("NC_PREFIX_CACHE", &env_pfx_present, &env_pfx_val, &env_err)) {
+            std::fprintf(stderr, "[main] Error: %s\n", env_err.c_str());
+            return 1;
+        }
+    }
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -784,6 +802,7 @@ int main(int argc, char** argv) {
         else if (a == "--slots")          rt.max_slots = std::stoi(next_arg());
         else if (a == "--mtp")            rt.mtp_steps = std::stoi(next_arg());
         else if (a == "--no-overlap")     rt.enable_shortcut_overlap = false;
+        else if (a == "--deterministic")  rt.deterministic = true;
         else if (a == "--serve-socket")   sock_path = next_arg();
         else if (a == "--prompt-ids")     prompt_csv = next_arg();
         else if (a == "--max-tokens")     sp.max_tokens = std::stoi(next_arg());

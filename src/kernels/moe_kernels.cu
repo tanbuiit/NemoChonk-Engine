@@ -2,7 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <cuda_bf16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
@@ -196,21 +201,31 @@ __global__ void sigmoid_bias_topk_kernel_cutlass(
     int t = blockIdx.x;
     if (t >= T) return;
 
-    __shared__ float s_scores[512];
-    __shared__ float s_keys[512];
-    __shared__ int32_t s_ids[16];
-    __shared__ float s_wts[16];
+    auto is_finite_f32 = [](float x) -> bool {
+        return (__float_as_uint(x) & 0x7F800000u) != 0x7F800000u;
+    };
 
+    __shared__ float   s_scores[512];
+    __shared__ float   s_keys[512];
+    __shared__ uint8_t s_used[512];
+    __shared__ int32_t s_ids[16];
+    __shared__ float   s_wts[16];
+
+    const int E_eff = (num_experts <= 512) ? num_experts : 512;
     const float* row = logits + static_cast<int64_t>(t) * num_experts;
-    for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
+    for (int e = threadIdx.x; e < E_eff; e += blockDim.x) {
         float lg = row[e];
+        float rb = router_bias[e];
         float sc = sigmoidf_fast(lg);
-        s_scores[e] = sc;
-        s_keys[e]   = (bias_in_logit_space ? lg : sc) + router_bias[e];
+        float kv = (bias_in_logit_space ? lg : sc) + rb;
+        const bool ok = is_finite_f32(lg) && is_finite_f32(rb) && is_finite_f32(sc) && is_finite_f32(kv);
+        s_scores[e] = ok ? sc : 0.0f;
+        s_keys[e]   = ok ? kv : 0.0f;
+        s_used[e]   = ok ? 0u : 1u; // Exclude nonfinite keys from selection
     }
     __syncthreads();
 
-    // 1 block of 128 threads -> iterative max-reduction over 512 experts for top_k=10 (ultra-fast in SMEM!)
+    // 1 block of 128 threads -> iterative max-reduction over <=512 experts for top_k=10 (ultra-fast in SMEM!)
     __shared__ float s_best_val[4];
     __shared__ int32_t s_best_idx[4];
 
@@ -220,19 +235,20 @@ __global__ void sigmoid_bias_topk_kernel_cutlass(
     for (int k = 0; k < top_k; ++k) {
         float best_v = -FLT_MAX;
         int32_t best_i = 0x7FFFFFFF;
-        for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
+        for (int e = threadIdx.x; e < E_eff; e += blockDim.x) {
+            if (s_used[e] != 0u) continue;
             float kv = s_keys[e];
-            if (kv > best_v || (kv == best_v && e < best_i)) {
+            if (best_i == 0x7FFFFFFF || kv > best_v || (kv == best_v && e < best_i)) {
                 best_v = kv;
                 best_i = e;
             }
         }
-        // Warp-level argmax reduction
+        // Warp-level argmax reduction (invalid sentinel 0x7FFFFFFF never beats a valid candidate)
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
             int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
-            if (ov > best_v || (ov == best_v && oi < best_i)) {
+            if (oi != 0x7FFFFFFF && (best_i == 0x7FFFFFFF || ov > best_v || (ov == best_v && oi < best_i))) {
                 best_v = ov;
                 best_i = oi;
             }
@@ -247,18 +263,20 @@ __global__ void sigmoid_bias_topk_kernel_cutlass(
             float bv = s_best_val[0];
             int32_t bi = s_best_idx[0];
             for (int w = 1; w < 4; ++w) {
-                if (s_best_val[w] > bv || (s_best_val[w] == bv && s_best_idx[w] < bi)) {
+                int32_t wi = s_best_idx[w];
+                if (wi != 0x7FFFFFFF && (bi == 0x7FFFFFFF || s_best_val[w] > bv || (s_best_val[w] == bv && wi < bi))) {
                     bv = s_best_val[w];
-                    bi = s_best_idx[w];
+                    bi = wi;
                 }
             }
-            if (bi < 0 || bi >= num_experts) {
-                s_ids[k] = (num_experts > 0) ? (k % num_experts) : 0;
-                s_wts[k] = 0.0f;
+            if (bi >= 0 && bi < E_eff && s_used[bi] == 0u) {
+                s_ids[k]   = bi;
+                s_wts[k]   = s_scores[bi];
+                s_used[bi] = 1u; // Permanently exclude chosen expert from subsequent passes
             } else {
-                s_ids[k] = bi;
-                s_wts[k] = isfinite(s_scores[bi]) ? s_scores[bi] : 0.0f;
-                s_keys[bi] = -FLT_MAX; // Mask out for next iteration
+                // Insufficient finite candidates: pad safely with -1 and zero weight (never duplicate or OOB index)
+                s_ids[k] = -1;
+                s_wts[k] = 0.0f;
             }
         }
         __syncthreads();
@@ -363,6 +381,7 @@ __global__ void moe_mxfp4_w1_clamped_relu2_kernel_cutlass(
 
 // Stage 2: Fused w2 MXFP4 GEMV + weighted top-10 accumulation directly into out_accum_f32 [T, 768]
 // K = 4096 = 128 MXFP4 blocks -> 4 iterations per warp (32 lanes * 4 = 128 blocks)!
+template <bool DETERMINISTIC = false>
 __global__ void moe_mxfp4_w2_accum_kernel_cutlass(
     const __nv_bfloat16* __restrict__ inter_in, // [T * 10, 4096]
     const int32_t* __restrict__ topk_ids,       // [T, 10]
@@ -370,19 +389,23 @@ __global__ void moe_mxfp4_w2_accum_kernel_cutlass(
     const uint8_t* __restrict__ w2_data,        // [E, 768, 2048]
     const uint8_t* __restrict__ w2_scale,       // [E, 768, 128]
     float* __restrict__ out_accum_f32,          // [T, 768] (zero-initialized)
-    int T, int top_k, int num_experts, int hidden_dim, int latent_dim)
+    int T, int top_k, int hidden_dim, int latent_dim,
+    int num_experts = 512,
+    float* __restrict__ split_out_f32 = nullptr)
 {
     int slot = blockIdx.y; // 0 .. T*top_k - 1
-    int t = slot / top_k;
-    int expert_id = topk_ids[slot];
-    if (expert_id < 0 || expert_id >= num_experts) return;
-
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int n = blockIdx.x * (blockDim.x >> 5) + warp;
     if (n >= latent_dim) return;
 
-    float router_w = topk_weights[slot];
+    int expert_id = topk_ids[slot];
+    if (expert_id < 0 || expert_id >= num_experts) {
+        if constexpr (DETERMINISTIC) {
+            if (lane == 0) split_out_f32[static_cast<int64_t>(slot) * latent_dim + n] = 0.0f;
+        }
+        return;
+    }
     int num_blocks_k = hidden_dim / 32; // 128
 
     int64_t row_idx = static_cast<int64_t>(expert_id) * latent_dim + n;
@@ -413,9 +436,15 @@ __global__ void moe_mxfp4_w2_accum_kernel_cutlass(
         acc = fmaf(blk_sum, sc, acc);
     }
 
-    float sum = warp_reduce_sum(acc) * router_w;
+    float sum = warp_reduce_sum(acc);
     if (lane == 0) {
-        atomicAdd(&out_accum_f32[static_cast<int64_t>(t) * latent_dim + n], sum);
+        if constexpr (DETERMINISTIC) {
+            split_out_f32[static_cast<int64_t>(slot) * latent_dim + n] = sum;
+        } else {
+            int t = slot / top_k;
+            float router_w = topk_weights[slot];
+            atomicAdd(&out_accum_f32[static_cast<int64_t>(t) * latent_dim + n], sum * router_w);
+        }
     }
 }
 
@@ -459,6 +488,7 @@ __device__ __forceinline__ __half2 decode_fp4x2_h2_hw(uint8_t packed) {
 //   - Runs in 1 block (~3 us): ZERO cudaStreamSynchronize, ZERO D2H/H2D!
 //   - Also zeroes out_accum_f32 [T, L] in the same launch (eliminates cudaMemsetAsync!)
 // ============================================================================
+template <bool DET = false>
 __global__ void moe_dedup_small_batch_kernel_cutlass(
     const int32_t* __restrict__ topk_ids,    // [T * 10]
     const float* __restrict__ topk_weights,  // [T * 10]
@@ -480,7 +510,8 @@ __global__ void moe_dedup_small_batch_kernel_cutlass(
     int32_t* __restrict__ t8_offs  = nullptr,
     int32_t* __restrict__ t8_cnts  = nullptr,
     unsigned long long* __restrict__ d_stats6 = nullptr,
-    int32_t* __restrict__ gather_rank = nullptr)
+    int32_t* __restrict__ gather_rank = nullptr,
+    int32_t* __restrict__ slot_to_pos = nullptr)
 {
     __shared__ int32_t s_cnt[512];
     __shared__ int32_t s_cur[512];
@@ -494,11 +525,15 @@ __global__ void moe_dedup_small_batch_kernel_cutlass(
     int lane = tid & 31;
     int total_slots = T * top_k;
 
-    // 1. Zero out_accum_f32 [T * L] (vectorized float4)
-    int total_f4 = (T * L) >> 2;
-    float4* acc4 = reinterpret_cast<float4*>(out_accum_f32);
-    for (int i = tid; i < total_f4; i += blockDim.x) {
-        acc4[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    // 1. Zero out_accum_f32 [T * L] (only needed on non-deterministic atomicAdd path)
+    if constexpr (!DET) {
+        if (out_accum_f32 != nullptr) {
+            int total_f4 = (T * L) >> 2;
+            float4* acc4 = reinterpret_cast<float4*>(out_accum_f32);
+            for (int i = tid; i < total_f4; i += blockDim.x) {
+                acc4[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
     }
 
     // 2. Zero expert histogram
@@ -506,10 +541,20 @@ __global__ void moe_dedup_small_batch_kernel_cutlass(
     s_cnt[tid + 256] = 0;
     __syncthreads();
 
-    // 3. Count occurrences of each expert across all T * top_k slots (<= 320 for T <= 32)
+    auto slot_is_valid_unique = [&](int slot_idx) -> bool {
+        int e = topk_ids[slot_idx];
+        if (e < 0 || e >= E) return false;
+        int tok_base = (slot_idx / top_k) * top_k;
+        for (int p = tok_base; p < slot_idx; ++p) {
+            if (topk_ids[p] == e) return false; // Reject duplicate valid expert ID in same token row
+        }
+        return true;
+    };
+
+    // 3. Count unique valid expert occurrences per token row across all T * top_k slots (guarantees s_cnt[e] <= T!)
     for (int i = tid; i < total_slots; i += blockDim.x) {
-        int e = topk_ids[i];
-        if (e >= 0 && e < E) {
+        if (slot_is_valid_unique(i)) {
+            int e = topk_ids[i];
             atomicAdd(&s_cnt[e], 1);
         }
     }
@@ -618,11 +663,26 @@ __global__ void moe_dedup_small_batch_kernel_cutlass(
     emit_exp(e1, c1, off0 + c0, up0 + u0, p4_0 + t4_0, p8_0 + t8_0);
     __syncthreads();
 
-    // 5. Deterministic token-order scatter into expert-grouped positions (total_slots <= 320, <0.5 us)
-    if (tid == 0) {
+    // 5. Scatter gather_tok / gather_wt into expert-grouped positions (no CPU sync!)
+    if constexpr (DET) {
+        if (tid == 0) {
+            for (int i = 0; i < total_slots; ++i) {
+                if (slot_is_valid_unique(i)) {
+                    int e   = topk_ids[i];
+                    int pos = s_cur[e]++;
+                    gather_tok[pos] = i / top_k;
+                    gather_wt[pos]  = topk_weights[i];
+                    if (slot_to_pos != nullptr) slot_to_pos[i] = pos;
+                } else if (slot_to_pos != nullptr) {
+                    slot_to_pos[i] = -1;
+                }
+            }
+        }
+    } else if (tid == 0) {
+        // Production path (R1-R10): serial scatter keeps stable token order + rank telemetry
         for (int i = 0; i < total_slots; ++i) {
-            int e = topk_ids[i];
-            if (e >= 0 && e < E) {
+            if (slot_is_valid_unique(i)) {
+                int e = topk_ids[i];
                 int dst = s_cur[e]++;
                 gather_tok[dst] = i / top_k;
                 gather_wt[dst]  = topk_weights[i];
@@ -2065,6 +2125,7 @@ __global__ __launch_bounds__(256, 2) void moe_grouped_mxfp4_w1_dedup_flash1536_k
 // Zero-Sync Deduplicated W2 + Weighted FP32 Accum for T = 2..16:
 //   - Reads w2_data ONCE for up to 8 tokens (chunked by 8 for cnt = 9..16 from L2)!
 //   - 8 warps/block halves inter_in L2 traffic and launch overhead!
+template <bool DETERMINISTIC = false>
 __global__ void moe_grouped_mxfp4_w2_dedup_accum_kernel_cutlass(
     const __nv_bfloat16* __restrict__ inter_in,   // [total_slots, 4096]
     const int32_t* __restrict__ d_num_uniq,       // [1]
@@ -2076,7 +2137,8 @@ __global__ void moe_grouped_mxfp4_w2_dedup_accum_kernel_cutlass(
     const uint8_t* __restrict__ w2_data,          // [E, 768, 2048]
     const uint8_t* __restrict__ w2_scale,         // [E, 768, 128]
     float* __restrict__ out_accum_f32,            // [T, 768]
-    int hidden_dim, int latent_dim)
+    int hidden_dim, int latent_dim,
+    float* __restrict__ split_out_f32 = nullptr)
 {
     int ui = blockIdx.y;
     if (ui >= *d_num_uniq) return;
@@ -2133,9 +2195,13 @@ __global__ void moe_grouped_mxfp4_w2_dedup_accum_kernel_cutlass(
         for (int m = 0; m < m_tile; ++m) {
             float sum = warp_reduce_sum(acc[m]);
             if (lane == 0) {
-                int tok = gather_tok[off + m0 + m];
-                float wt = gather_wt[off + m0 + m];
-                atomicAdd(&out_accum_f32[static_cast<int64_t>(tok) * latent_dim + n], sum * wt);
+                if constexpr (DETERMINISTIC) {
+                    split_out_f32[static_cast<int64_t>(off + m0 + m) * latent_dim + n] = sum;
+                } else {
+                    int tok = gather_tok[off + m0 + m];
+                    float wt = gather_wt[off + m0 + m];
+                    atomicAdd(&out_accum_f32[static_cast<int64_t>(tok) * latent_dim + n], sum * wt);
+                }
             }
         }
     }
@@ -2607,6 +2673,58 @@ __global__ void moe_combine_grouped_kernel_cutlass(
         }
         dst2[d] = __floats2bfloat162_rn(sum_x, sum_y);
     }
+}
+
+// Opt-in fixed-order FP32 combine over [top_k slots] x [split_k K-slices].
+// Note: sums splits unweighted per expert then applies fmaf(weight, slot_sum, tot);
+// verify model quality against stock in addition to repeatability.
+__global__ void moe_combine_split_f32_kernel(
+    const float* __restrict__ split_out_f32,     // [total_slots * split_k, L]
+    const int32_t* __restrict__ slot_to_pos,     // optional [T * top_k]; nullptr => identity
+    const int32_t* __restrict__ topk_ids,        // [T * top_k]
+    const float* __restrict__ topk_weights,      // [T * top_k]
+    float* __restrict__ out_accum_f32,           // optional [T, L]
+    __nv_bfloat16* __restrict__ out_latent,      // [T, L]
+    int T, int top_k, int num_experts, int split_k, int L,
+    bool skip_f32_to_bf16)
+{
+    int t = blockIdx.y;
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T) return;
+
+    __shared__ int32_t s_pos[16];
+    __shared__ float   s_wt[16];
+    if (threadIdx.x < top_k && threadIdx.x < 16) {
+        int s = t * top_k + threadIdx.x;
+        int e = topk_ids[s];
+        bool ok = (e >= 0 && e < num_experts);
+        if (ok && slot_to_pos == nullptr) {
+            int row_base = t * top_k;
+            for (int prev = row_base; prev < s; ++prev) {
+                if (topk_ids[prev] == e) { ok = false; break; }
+            }
+        }
+        s_pos[threadIdx.x] = ok ? (slot_to_pos ? slot_to_pos[s] : s) : -1;
+        s_wt[threadIdx.x]  = ok ? topk_weights[s] : 0.0f;
+    }
+    __syncthreads();
+    if (n >= L) return;
+
+    float tot = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        int pos = s_pos[k];
+        if (pos >= 0) {
+            float slot_sum = 0.0f;
+            int64_t base = static_cast<int64_t>(pos) * split_k;
+            for (int sp = 0; sp < split_k; ++sp) {
+                slot_sum += split_out_f32[(base + sp) * L + n];
+            }
+            tot = fmaf(s_wt[k], slot_sum, tot);
+        }
+    }
+    int64_t out_idx = static_cast<int64_t>(t) * L + n;
+    if (out_accum_f32 != nullptr) out_accum_f32[out_idx] = tot;
+    if (!skip_f32_to_bf16) out_latent[out_idx] = __float2bfloat16(tot);
 }
 
 // ============================================================================
@@ -4571,7 +4689,7 @@ __device__ __forceinline__ void ldmatrix_m16n16_x2_trans_b8(
 //   - 2-stage cp.async.cg 16B (exact 128B bursts, zero DRAM read on dead k_in!)
 //   - ZERO s_live_k barrier (predicated directly on live bitmask; iterates set bits via __ffs!)
 //   - Exact power-of-2 UE8M0 pre-scale eliminates blk_acc!
-template <int L2_BYTES = 128, bool WARP_COMPACT = true>
+template <int L2_BYTES = 128, bool WARP_COMPACT = true, bool DETERMINISTIC = false>
 __global__ void moe_w2_kmajor_sparse_t1_kernel_cutlass(
     const __nv_bfloat16* __restrict__ inter_in,   // [T * 10, 4096]
     const uint32_t* __restrict__ act_mask,        // [T * 10, 128]
@@ -4579,18 +4697,24 @@ __global__ void moe_w2_kmajor_sparse_t1_kernel_cutlass(
     const float* __restrict__ topk_weights,       // [T, 10]
     const W2StripeK32* __restrict__ w2_kmajor,    // [E, 128, 3]
     float* __restrict__ out_accum_f32,            // [T, 768]
-    int top_k, int num_experts, int hidden_dim, int latent_dim, int split_k)
+    int top_k, int num_experts, int hidden_dim, int latent_dim, int split_k,
+    float* __restrict__ split_out_f32 = nullptr)
 {
-    int slot      = blockIdx.y;
-    int expert_id = topk_ids[slot];
-    if (expert_id < 0 || expert_id >= num_experts) return;
-
+    int slot        = blockIdx.y;
     int num_stripes = latent_dim >> 8; // 3
     int sp          = blockIdx.x / num_stripes;
     int n_stripe    = blockIdx.x - sp * num_stripes;
     int tid         = threadIdx.x; // 0..255 == n_local!
     int n_abs       = (n_stripe << 8) + tid;
     if (n_abs >= latent_dim) return;
+
+    int expert_id = topk_ids[slot];
+    if (expert_id < 0 || expert_id >= num_experts) {
+        if constexpr (DETERMINISTIC) {
+            split_out_f32[(static_cast<int64_t>(slot) * split_k + sp) * latent_dim + n_abs] = 0.0f;
+        }
+        return;
+    }
 
     int num_bk   = hidden_dim >> 5; // 128
     int bk_start = (sp * num_bk) / split_k;
@@ -4663,7 +4787,12 @@ __global__ void moe_w2_kmajor_sparse_t1_kernel_cutlass(
         __syncthreads();
     }
     int n_live = s_n_live;
-    if (n_live == 0) return;
+    if (n_live == 0) {
+        if constexpr (DETERMINISTIC) {
+            split_out_f32[(static_cast<int64_t>(slot) * split_k + sp) * latent_dim + n_abs] = 0.0f;
+        }
+        return;
+    }
 
     const W2StripeK32* exp_base = w2_kmajor + static_cast<int64_t>(expert_id) * num_bk * num_stripes;
     const __nv_bfloat16* x_row  = inter_in + static_cast<int64_t>(slot) * hidden_dim;
@@ -4715,7 +4844,9 @@ __global__ void moe_w2_kmajor_sparse_t1_kernel_cutlass(
         }
     }
 
-    if (acc != 0.0f) {
+    if constexpr (DETERMINISTIC) {
+        split_out_f32[(static_cast<int64_t>(slot) * split_k + sp) * latent_dim + n_abs] = acc;
+    } else if (acc != 0.0f) {
         int t = slot / top_k;
         float wt = topk_weights[slot];
         atomicAdd(&out_accum_f32[static_cast<int64_t>(t) * latent_dim + n_abs], acc * wt);
@@ -4726,7 +4857,7 @@ __global__ void moe_w2_kmajor_sparse_t1_kernel_cutlass(
 //   - 2-stage cp.async.cg 16B (exact 128B bursts, zero DRAM read on dead k_in!)
 //   - Eliminates s_live_k & 3rd barrier inside issue_stage (2 barriers/k_blk, 0 prefix scans!)
 //   - Exact power-of-2 UE8M0 pre-scale eliminates blk_acc[M_CAP] (high occupancy at M_CAP=32!)
-template <int M_CAP, int L2_BYTES = 128, bool WARP_COMPACT = true>
+template <int M_CAP, int L2_BYTES = 128, bool WARP_COMPACT = true, bool DETERMINISTIC = false>
 __global__ void moe_w2_kmajor_sparse_dedup_kernel_cutlass(
     const __nv_bfloat16* __restrict__ inter_in,   // [total_slots, 4096]
     const uint32_t* __restrict__ act_mask,        // [total_slots, 128]
@@ -4738,7 +4869,8 @@ __global__ void moe_w2_kmajor_sparse_dedup_kernel_cutlass(
     const float* __restrict__ gather_wt,          // [total_slots]
     const W2StripeK32* __restrict__ w2_kmajor,    // [E, 128, 3]
     float* __restrict__ out_accum_f32,            // [T, 768]
-    int hidden_dim, int latent_dim, int split_k)
+    int hidden_dim, int latent_dim, int split_k,
+    float* __restrict__ split_out_f32 = nullptr)
 {
     int ui = blockIdx.y;
     if (ui >= *d_num_uniq) return;
@@ -4756,6 +4888,15 @@ __global__ void moe_w2_kmajor_sparse_dedup_kernel_cutlass(
     int lane        = tid & 31;
     int n_abs       = (n_stripe << 8) + tid;
     if (n_abs >= latent_dim) return;
+
+    if (cnt > M_CAP || expert_id < 0 || expert_id >= 512) {
+        if constexpr (DETERMINISTIC) {
+            for (int m = 0; m < cnt; ++m) {
+                split_out_f32[(static_cast<int64_t>(off + m) * split_k + sp) * latent_dim + n_abs] = 0.0f;
+            }
+        }
+        return;
+    }
 
     int num_bk   = hidden_dim >> 5; // 128
     int bk_start = (sp * num_bk) / split_k;
@@ -4849,7 +4990,14 @@ __global__ void moe_w2_kmajor_sparse_dedup_kernel_cutlass(
     }
 
     int n_live = s_n_live;
-    if (n_live == 0) return;
+    if (n_live == 0) {
+        if constexpr (DETERMINISTIC) {
+            for (int m = 0; m < cnt; ++m) {
+                split_out_f32[(static_cast<int64_t>(off + m) * split_k + sp) * latent_dim + n_abs] = 0.0f;
+            }
+        }
+        return;
+    }
 
     const W2StripeK32* exp_base = w2_kmajor + static_cast<int64_t>(expert_id) * num_bk * num_stripes;
 
@@ -4937,8 +5085,12 @@ __global__ void moe_w2_kmajor_sparse_dedup_kernel_cutlass(
 
     #pragma unroll
     for (int m = 0; m < M_CAP; ++m) {
-        if (m < cnt && acc[m] != 0.0f) {
-            atomicAdd(&out_accum_f32[static_cast<int64_t>(s_tok[m]) * latent_dim + n_abs], acc[m] * s_wt[m]);
+        if (m < cnt) {
+            if constexpr (DETERMINISTIC) {
+                split_out_f32[(static_cast<int64_t>(off + m) * split_k + sp) * latent_dim + n_abs] = acc[m];
+            } else if (acc[m] != 0.0f) {
+                atomicAdd(&out_accum_f32[static_cast<int64_t>(s_tok[m]) * latent_dim + n_abs], acc[m] * s_wt[m]);
+            }
         }
     }
 }
@@ -4948,7 +5100,7 @@ __global__ void moe_w2_kmajor_sparse_dedup_kernel_cutlass(
 //     serial tid==0 compaction, and 2x redundant FP4 decodes!
 //   - Exact aligned 128B coalesced warp loads (`ld.global.cs.u32`), 4-deep register lookahead, SK=14 (4 K32-blks/CTA),
 //     64 regs, 0 bytes stack/spills, handles all T=2..32 via 4-token tiles!
-template <int N_WARPS = 6, int SK = 14, int PIPE = 4>
+template <int N_WARPS = 6, int SK = 14, int PIPE = 4, bool DETERMINISTIC = false>
 __global__ void moe_w2_kmajor_sparse_dedup_direct_8out_kernel_cutlass(
     const __nv_bfloat16* __restrict__ inter_in,   // [total_slots, 1792]
     const uint32_t* __restrict__ act_mask,        // [total_slots, 56]
@@ -4960,7 +5112,8 @@ __global__ void moe_w2_kmajor_sparse_dedup_direct_8out_kernel_cutlass(
     const float* __restrict__ gather_wt,          // [total_slots]
     const W2StripeK32* __restrict__ w2_kmajor,    // [E, 56, 6]
     float* __restrict__ out_accum_f32,            // [T, 1536]
-    int hidden_dim, int latent_dim)
+    int hidden_dim, int latent_dim,
+    float* __restrict__ split_out_f32 = nullptr)
 {
     constexpr int THREADS     = N_WARPS * 32;
     constexpr int MAX_BK_SPAN = (1792 / 32 + SK - 1) / SK; // 4 for SK=14
@@ -4983,6 +5136,18 @@ __global__ void moe_w2_kmajor_sparse_dedup_direct_8out_kernel_cutlass(
     int lane     = tid & 31;
     int n_stripe = sg * N_WARPS + warp;
     if (n_stripe >= num_stripes) return;
+
+    if (cnt > 4 || expert_id < 0 || expert_id >= 512) {
+        if constexpr (DETERMINISTIC) {
+            const int n0_z = ((lane >> 1) << 4) + ((lane & 1) << 2);
+            const int n_base_z = (n_stripe << 8) + n0_z;
+            for (int m = 0; m < cnt; ++m) {
+                float* dst_z = split_out_f32 + (static_cast<int64_t>(off + m) * SK + sp) * latent_dim + n_base_z;
+                for (int r = 0; r < 4; ++r) { dst_z[r] = 0.0f; dst_z[8 + r] = 0.0f; }
+            }
+        }
+        return;
+    }
 
     int num_bk   = hidden_dim >> 5; // 56
     int bk_start = (sp * num_bk) / SK;
@@ -5047,8 +5212,8 @@ __global__ void moe_w2_kmajor_sparse_dedup_direct_8out_kernel_cutlass(
             uint32_t sc_lo_u32 = ld_cs_u32(blk->scale + n0);
             uint32_t sc_hi_u32 = ld_cs_u32(blk->scale + n0 + 8);
 
-            int k_q[PIPE];
-            uint32_t w_q[PIPE];
+            int k_q[PIPE]{};
+            uint32_t w_q[PIPE]{};
             int n_in = 0;
             #pragma unroll
             for (int p = 0; p < PIPE; ++p) {
@@ -5109,13 +5274,22 @@ __global__ void moe_w2_kmajor_sparse_dedup_direct_8out_kernel_cutlass(
         #pragma unroll
         for (int m = 0; m < M; ++m) {
             if (m < cnt) {
-                int tok    = s_tok[m];
-                float wt   = s_wt[m];
-                float* dst = out_accum_f32 + static_cast<int64_t>(tok) * latent_dim + n_abs_base;
-                #pragma unroll
-                for (int b = 0; b < 4; ++b) {
-                    if (acc_lo[m][b] != 0.0f) atomicAdd(dst + b, acc_lo[m][b] * wt);
-                    if (acc_hi[m][b] != 0.0f) atomicAdd(dst + 8 + b, acc_hi[m][b] * wt);
+                if constexpr (DETERMINISTIC) {
+                    float* dst = split_out_f32 + (static_cast<int64_t>(off + m) * SK + sp) * latent_dim + n_abs_base;
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        dst[b]     = acc_lo[m][b];
+                        dst[8 + b] = acc_hi[m][b];
+                    }
+                } else {
+                    int tok    = s_tok[m];
+                    float wt   = s_wt[m];
+                    float* dst = out_accum_f32 + static_cast<int64_t>(tok) * latent_dim + n_abs_base;
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        if (acc_lo[m][b] != 0.0f) atomicAdd(dst + b, acc_lo[m][b] * wt);
+                        if (acc_hi[m][b] != 0.0f) atomicAdd(dst + 8 + b, acc_hi[m][b] * wt);
+                    }
                 }
             }
         }
@@ -5127,7 +5301,7 @@ __global__ void moe_w2_kmajor_sparse_dedup_direct_8out_kernel_cutlass(
 }
 
 // Round 7 Bet A (low-register 40-reg variant, NC_FLASH_V7_W2_DIRECT=2): 6 warps x 3 stripes (4 outputs/lane)
-template <int N_WARPS = 6, int SK = 14, int PIPE = 4>
+template <int N_WARPS = 6, int SK = 14, int PIPE = 4, bool DETERMINISTIC = false>
 __global__ void moe_w2_kmajor_sparse_dedup_direct_4out_kernel_cutlass(
     const __nv_bfloat16* __restrict__ inter_in,
     const uint32_t* __restrict__ act_mask,
@@ -5139,7 +5313,8 @@ __global__ void moe_w2_kmajor_sparse_dedup_direct_4out_kernel_cutlass(
     const float* __restrict__ gather_wt,
     const W2StripeK32* __restrict__ w2_kmajor,
     float* __restrict__ out_accum_f32,
-    int hidden_dim, int latent_dim)
+    int hidden_dim, int latent_dim,
+    float* __restrict__ split_out_f32 = nullptr)
 {
     constexpr int THREADS         = N_WARPS * 32;
     constexpr int MAX_BK_SPAN     = (1792 / 32 + SK - 1) / SK;
@@ -5162,6 +5337,19 @@ __global__ void moe_w2_kmajor_sparse_dedup_direct_4out_kernel_cutlass(
     int n_stripe = sg * STRIPES_PER_CTA + (warp >> 1);
     int w_half   = warp & 1;
     if (n_stripe >= num_stripes) return;
+
+    if (cnt > 4 || expert_id < 0 || expert_id >= 512) {
+        if constexpr (DETERMINISTIC) {
+            const int hl_z = (w_half << 5) + lane;
+            const int n0_z = ((hl_z >> 2) << 4) + ((hl_z & 3) << 1);
+            const int n_base_z = (n_stripe << 8) + n0_z;
+            for (int m = 0; m < cnt; ++m) {
+                float* dst_z = split_out_f32 + (static_cast<int64_t>(off + m) * SK + sp) * latent_dim + n_base_z;
+                dst_z[0] = 0.0f; dst_z[1] = 0.0f; dst_z[8] = 0.0f; dst_z[9] = 0.0f;
+            }
+        }
+        return;
+    }
 
     int num_bk   = hidden_dim >> 5;
     int bk_start = (sp * num_bk) / SK;
@@ -5219,7 +5407,7 @@ __global__ void moe_w2_kmajor_sparse_dedup_direct_4out_kernel_cutlass(
             const W2StripeK32* blk = exp_base + static_cast<int64_t>(bk) * num_stripes + n_stripe;
             uint16_t sc_lo_u16 = ld_cs_u16(blk->scale + n0);
             uint16_t sc_hi_u16 = ld_cs_u16(blk->scale + n0 + 8);
-            int k_q[PIPE]; uint16_t w_q[PIPE]; int n_in = 0;
+            int k_q[PIPE]{}; uint16_t w_q[PIPE]{}; int n_in = 0;
             #pragma unroll
             for (int p = 0; p < PIPE; ++p) {
                 if (live != 0u) {
@@ -5261,12 +5449,20 @@ __global__ void moe_w2_kmajor_sparse_dedup_direct_4out_kernel_cutlass(
         #pragma unroll
         for (int m = 0; m < M; ++m) {
             if (m < cnt) {
-                int tok = s_tok[m]; float wt = s_wt[m];
-                float* dst = out_accum_f32 + static_cast<int64_t>(tok) * latent_dim + n_abs_base;
-                if (acc_lo[m][0] != 0.0f) atomicAdd(dst + 0, acc_lo[m][0] * wt);
-                if (acc_lo[m][1] != 0.0f) atomicAdd(dst + 1, acc_lo[m][1] * wt);
-                if (acc_hi[m][0] != 0.0f) atomicAdd(dst + 8, acc_hi[m][0] * wt);
-                if (acc_hi[m][1] != 0.0f) atomicAdd(dst + 9, acc_hi[m][1] * wt);
+                if constexpr (DETERMINISTIC) {
+                    float* dst = split_out_f32 + (static_cast<int64_t>(off + m) * SK + sp) * latent_dim + n_abs_base;
+                    dst[0] = acc_lo[m][0];
+                    dst[1] = acc_lo[m][1];
+                    dst[8] = acc_hi[m][0];
+                    dst[9] = acc_hi[m][1];
+                } else {
+                    int tok = s_tok[m]; float wt = s_wt[m];
+                    float* dst = out_accum_f32 + static_cast<int64_t>(tok) * latent_dim + n_abs_base;
+                    if (acc_lo[m][0] != 0.0f) atomicAdd(dst + 0, acc_lo[m][0] * wt);
+                    if (acc_lo[m][1] != 0.0f) atomicAdd(dst + 1, acc_lo[m][1] * wt);
+                    if (acc_hi[m][0] != 0.0f) atomicAdd(dst + 8, acc_hi[m][0] * wt);
+                    if (acc_hi[m][1] != 0.0f) atomicAdd(dst + 9, acc_hi[m][1] * wt);
+                }
             }
         }
     };
@@ -6731,6 +6927,15 @@ struct GpuSmallDedupBuf {
             NC_CUDA_CHECK(cudaMalloc(&d_t8_cnts,  512 * sizeof(int32_t)));
         }
     }
+    size_t byte_footprint() const {
+        return d_num_uniq ? (3ULL * sizeof(int32_t) + 12ULL * 512ULL * sizeof(int32_t) + 320ULL * 128ULL * sizeof(uint32_t)) : 0ULL;
+    }
+    void release() {
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_num_uniq); cf(d_ids); cf(d_offs); cf(d_cnts); cf(d_gtok); cf(d_gwt); cf(d_act_mask);
+        cf(d_num_t4); cf(d_t4_ids); cf(d_t4_offs); cf(d_t4_cnts);
+        cf(d_num_t8); cf(d_t8_ids); cf(d_t8_offs); cf(d_t8_cnts);
+    }
 };
 static GpuSmallDedupBuf g_dedup;
 
@@ -6843,10 +7048,95 @@ struct GpuPrefillCohortBuf {
             NC_CUDA_CHECK(cudaMalloc(&d_cohort_cnt,   cap_cohorts * sizeof(int32_t)));
         }
     }
+    void check_capacity_no_resize(int slots, int n_cohorts) const {
+        int need_tiles = (slots / 64) + 1024;
+        if (!d_cur || !d_slot_to_pos || !d_tiles || !d_tile_mask || !d_cohort_start || !d_cohort_cnt ||
+            slots > cap_slots || need_tiles > cap_tiles || n_cohorts > cap_cohorts) {
+            throw std::runtime_error(
+                "launch_moe_mxfp4_latent: deterministic prefill cohort workspace capacity exceeded (no dynamic resize)");
+        }
+    }
+    size_t byte_footprint() const {
+        if (!d_cur) return 0ULL;
+        return (512ULL * 4 + 4ULL + static_cast<size_t>(cap_slots) + static_cast<size_t>(cap_cohorts) * 2) * sizeof(int32_t)
+             + static_cast<size_t>(cap_tiles) * (sizeof(MoeCohortTile) + 128ULL * sizeof(uint32_t));
+    }
+    void release() {
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_cur); cf(d_counts); cf(d_small_ids); cf(d_small_offs); cf(d_small_cnts);
+        cf(d_slot_to_pos); cf(d_tiles); cf(d_tile_mask); cf(d_cohort_start); cf(d_cohort_cnt);
+        cap_slots = cap_tiles = cap_cohorts = 0;
+    }
 };
 static GpuPrefillCohortBuf g_cbuf;
 
+struct GpuPrefillBucketBuf {
+    int cap_slots = 0;
+    int cap_tiles = 0;
+    int32_t*       d_cur         = nullptr; // [512]
+    int32_t*       d_counts      = nullptr; // [4]: small, t64/n_tc, t32, t16
+    int32_t*       d_small_ids   = nullptr; // [512]
+    int32_t*       d_small_offs  = nullptr; // [512]
+    int32_t*       d_small_cnts  = nullptr; // [512]
+    int32_t*       d_slot_to_pos = nullptr; // [cap_slots]
+    MoeTcTile*     d_t64         = nullptr; // [cap_tiles]
+    MoeTcTile*     d_t32         = nullptr; // [512]
+    MoeTcTile*     d_t16         = nullptr; // [512]
+    MoeExpertSpan* d_tc_spans    = nullptr; // [512]
+    void ensure(int slots) {
+        if (!d_cur) {
+            NC_CUDA_CHECK(cudaMalloc(&d_cur,        512 * sizeof(int32_t)));
+            NC_CUDA_CHECK(cudaMalloc(&d_counts,     4 * sizeof(int32_t)));
+            NC_CUDA_CHECK(cudaMalloc(&d_small_ids,  512 * sizeof(int32_t)));
+            NC_CUDA_CHECK(cudaMalloc(&d_small_offs, 512 * sizeof(int32_t)));
+            NC_CUDA_CHECK(cudaMalloc(&d_small_cnts, 512 * sizeof(int32_t)));
+            NC_CUDA_CHECK(cudaMalloc(&d_t32,        512 * sizeof(MoeTcTile)));
+            NC_CUDA_CHECK(cudaMalloc(&d_t16,        512 * sizeof(MoeTcTile)));
+            NC_CUDA_CHECK(cudaMalloc(&d_tc_spans,   512 * sizeof(MoeExpertSpan)));
+        }
+        if (slots > cap_slots) {
+            if (d_slot_to_pos) cudaFree(d_slot_to_pos);
+            cap_slots = std::max(slots, 65536);
+            NC_CUDA_CHECK(cudaMalloc(&d_slot_to_pos, cap_slots * sizeof(int32_t)));
+        }
+        int need_t64 = (slots / 33) + 512;
+        if (need_t64 > cap_tiles) {
+            if (d_t64) cudaFree(d_t64);
+            cap_tiles = std::max(need_t64, 4096);
+            NC_CUDA_CHECK(cudaMalloc(&d_t64, cap_tiles * sizeof(MoeTcTile)));
+        }
+    }
+    void check_capacity_no_resize(int slots) const {
+        int need_t64 = (slots / 33) + 512;
+        if (!d_cur || !d_slot_to_pos || !d_t64 || slots > cap_slots || need_t64 > cap_tiles) {
+            throw std::runtime_error(
+                "launch_moe_mxfp4_latent: deterministic prefill bucket workspace capacity exceeded (no dynamic resize)");
+        }
+    }
+    size_t byte_footprint() const {
+        if (!d_cur) return 0ULL;
+        return (512ULL * 4 + 4ULL + static_cast<size_t>(cap_slots)) * sizeof(int32_t)
+             + (1024ULL + static_cast<size_t>(cap_tiles)) * sizeof(MoeTcTile)
+             + 512ULL * sizeof(MoeExpertSpan);
+    }
+    void release() {
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_cur); cf(d_counts); cf(d_small_ids); cf(d_small_offs); cf(d_small_cnts);
+        cf(d_slot_to_pos); cf(d_t64); cf(d_t32); cf(d_t16); cf(d_tc_spans);
+        cap_slots = cap_tiles = 0;
+    }
+};
+static GpuPrefillBucketBuf g_pbuf;
+
 } // namespace
+
+static constexpr int MOE_SUPPORTED_TOP_K = 10;
+
+static inline bool checked_mul_size(size_t a, size_t b, size_t* out) {
+    if (a != 0 && b > (std::numeric_limits<size_t>::max() / a)) return false;
+    *out = a * b;
+    return true;
+}
 
 void warmup_moe_prefill_workspace(int max_batch_tokens) {
     g_dedup.ensure();
@@ -6855,6 +7145,149 @@ void warmup_moe_prefill_workspace(int max_batch_tokens) {
 
 void set_w1_nano_fast_override(int mode) { g_w1_nano_fast_ovr = mode; }
 void set_w2_wc_override(int mode)        { g_w2_wc_ovr = mode; }
+bool moe_deterministic_required_floats(
+    int max_T_small, int max_T_rowmajor, int top_k, int latent_dim, int max_split_k,
+    size_t* out_floats)
+{
+    if (!out_floats) return false;
+    if (top_k != MOE_SUPPORTED_TOP_K || max_T_small < 0 || max_T_rowmajor < 0 ||
+        max_split_k <= 0 || latent_dim <= 0 || (latent_dim % 32) != 0) {
+        return false;
+    }
+    size_t small_slices = 0;
+    if (!checked_mul_size(static_cast<size_t>(std::max(1, max_T_small)),
+                          static_cast<size_t>(max_split_k), &small_slices)) {
+        return false;
+    }
+    const size_t row_slices = static_cast<size_t>(std::max(1, max_T_rowmajor));
+    const size_t eff_slices = (small_slices > row_slices) ? small_slices : row_slices;
+    size_t p1 = 0, p2 = 0;
+    if (!checked_mul_size(eff_slices, static_cast<size_t>(top_k), &p1)) return false;
+    if (!checked_mul_size(p1, static_cast<size_t>(latent_dim), &p2)) return false;
+    *out_floats = p2;
+    return true;
+}
+
+bool alloc_moe_deterministic_workspace(
+    MoeDeterministicWorkspace& ws,
+    int max_T_small, int max_T_rowmajor, int max_T_prefill,
+    int top_k, int latent_dim, int max_split_k)
+{
+    if (ws.d_det_split_f32 != nullptr || ws.d_slot_to_pos != nullptr || ws.dedup_buf != nullptr || ws.prefill_cbuf != nullptr || ws.prefill_pbuf != nullptr || ws.enabled) {
+        std::fprintf(stderr, "[moe] Error: MoeDeterministicWorkspace already allocated; free before re-allocating.\n");
+        return false;
+    }
+    if (max_T_prefill < 0) return false;
+    size_t req_floats = 0;
+    if (!moe_deterministic_required_floats(
+            max_T_small, max_T_rowmajor, top_k, latent_dim, max_split_k, &req_floats)) {
+        return false;
+    }
+    size_t split_bytes = 0;
+    if (!checked_mul_size(req_floats, sizeof(float), &split_bytes)) return false;
+    const int eff_max_T = std::max(std::max(max_T_small, max_T_rowmajor), std::max(1, max_T_prefill));
+    if (eff_max_T > (std::numeric_limits<int>::max() / MOE_SUPPORTED_TOP_K)) return false;
+    const int max_prefill_slots = std::max(eff_max_T * MOE_SUPPORTED_TOP_K, 65536);
+    const int max_cohorts       = std::max(128, (max_prefill_slots / 64) + 16);
+
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+
+    float* split_ptr = nullptr;
+    int32_t* map_ptr = nullptr;
+    GpuSmallDedupBuf*    owned_dedup = nullptr;
+    GpuPrefillCohortBuf* owned_cbuf  = nullptr;
+    GpuPrefillBucketBuf* owned_pbuf  = nullptr;
+    try {
+        NC_CUDA_CHECK(cudaMalloc(&split_ptr, split_bytes));
+        NC_CUDA_CHECK(cudaMalloc(&map_ptr, 512ULL * sizeof(int32_t)));
+        owned_dedup = new GpuSmallDedupBuf();
+        owned_dedup->ensure();
+        owned_cbuf = new GpuPrefillCohortBuf();
+        owned_cbuf->ensure(max_prefill_slots, max_cohorts);
+        owned_pbuf = new GpuPrefillBucketBuf();
+        owned_pbuf->ensure(max_prefill_slots);
+        // Set kernel dynamic SMEM / carveout attributes once outside CUDA graph capture.
+        cudaFuncSetAttribute(moe_grouped_mxfp4_w1_dedup_flash1536_kernel<16>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+        cudaFuncSetAttribute(moe_grouped_mxfp4_w1_dedup_flash1536_kernel<16>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel<64, 128, 8, true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel<64, 128, 8, false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel<32, 128, 8, true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel<32, 128, 8, false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_mxfp4_qmma_kernel<64, 128, 8, true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_mxfp4_qmma_kernel<64, 128, 8, false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_mxfp4_qmma_kernel<96, 128, 8, true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_mxfp4_qmma_kernel<96, 128, 8, false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<64, 128, 8, true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<64, 128, 8, false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<80, 128, 8, true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<80, 128, 8, false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<96, 128, 8, true>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel<96, 128, 8, false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    } catch (...) {
+        if (owned_pbuf)  { owned_pbuf->release();  delete owned_pbuf; }
+        if (owned_cbuf)  { owned_cbuf->release();  delete owned_cbuf; }
+        if (owned_dedup) { owned_dedup->release(); delete owned_dedup; }
+        if (map_ptr)   cudaFree(map_ptr);
+        if (split_ptr) cudaFree(split_ptr);
+        return false;
+    }
+
+    ws.d_det_split_f32   = split_ptr;
+    ws.d_slot_to_pos     = map_ptr;
+    ws.dedup_buf         = owned_dedup;
+    ws.prefill_cbuf      = owned_cbuf;
+    ws.prefill_pbuf      = owned_pbuf;
+    ws.cap_floats        = req_floats;
+    ws.allocated_bytes   = split_bytes + 512ULL * sizeof(int32_t)
+                         + owned_dedup->byte_footprint()
+                         + owned_cbuf->byte_footprint()
+                         + owned_pbuf->byte_footprint();
+    ws.max_tokens        = eff_max_T;
+    ws.cap_prefill_slots = owned_cbuf->cap_slots;
+    ws.cap_prefill_tiles = owned_cbuf->cap_tiles;
+    ws.cap_cohorts       = owned_cbuf->cap_cohorts;
+    ws.device_id         = dev;
+    ws.enabled           = true;
+    return true;
+}
+
+void free_moe_deterministic_workspace(MoeDeterministicWorkspace& ws) {
+    if (ws.prefill_pbuf) {
+        auto* p = static_cast<GpuPrefillBucketBuf*>(ws.prefill_pbuf);
+        p->release();
+        delete p;
+    }
+    if (ws.prefill_cbuf) {
+        auto* c = static_cast<GpuPrefillCohortBuf*>(ws.prefill_cbuf);
+        c->release();
+        delete c;
+    }
+    if (ws.dedup_buf) {
+        auto* d = static_cast<GpuSmallDedupBuf*>(ws.dedup_buf);
+        d->release();
+        delete d;
+    }
+    if (ws.d_det_split_f32) cudaFree(ws.d_det_split_f32);
+    if (ws.d_slot_to_pos)   cudaFree(ws.d_slot_to_pos);
+    ws = MoeDeterministicWorkspace{};
+}
 
 namespace {
 
@@ -6876,9 +7309,11 @@ void dispatch_moe_prefill_v4_impl(
     int cohort_rows_req,
     bool persist_l2,
     cudaStream_t stream,
-    int w2_bn_override = 0)
+    int w2_bn_override,
+    GpuPrefillCohortBuf& cbuf,
+    bool allow_resize)
 {
-    constexpr int TOP_K = 10;
+    constexpr int TOP_K = MOE_SUPPORTED_TOP_K;
     const int total_slots = T * TOP_K;
     const int E = experts.num_experts;
     const int H = experts.hidden_dim;
@@ -6894,29 +7329,33 @@ void dispatch_moe_prefill_v4_impl(
         ? eff_cr_req : 0;
     const int n_cohorts = (cohort_rows > 0) ? ((total_slots + cohort_rows - 1) / cohort_rows) : 1;
 
-    g_cbuf.ensure(total_slots, n_cohorts);
+    if (allow_resize) {
+        cbuf.ensure(total_slots, n_cohorts);
+    } else {
+        cbuf.check_capacity_no_resize(total_slots, n_cohorts);
+    }
 
     const int small_max = qmma_mode ? 0 : MOE_SMALL_MAX_M;
     const bool fast_glue = use_moe_pf_fast_glue();
     if (fast_glue) {
-        moe_prefill_bucket_hist_k<<<48, 256, 0, stream>>>(topk_ids, total_slots, E, g_cbuf.d_hist);
+        moe_prefill_bucket_hist_k<<<48, 256, 0, stream>>>(topk_ids, total_slots, E, cbuf.d_hist);
         moe_prefill_bucket_emit_par_k<<<1, 256, 0, stream>>>(
-            g_cbuf.d_hist, E, small_max, bm_sel, cohort_rows, n_cohorts,
-            g_cbuf.d_cur, g_cbuf.d_counts,
-            g_cbuf.d_small_ids, g_cbuf.d_small_offs, g_cbuf.d_small_cnts,
-            g_cbuf.d_tiles, g_cbuf.d_cohort_start, g_cbuf.d_cohort_cnt);
+            cbuf.d_hist, E, small_max, bm_sel, cohort_rows, n_cohorts,
+            cbuf.d_cur, cbuf.d_counts,
+            cbuf.d_small_ids, cbuf.d_small_offs, cbuf.d_small_cnts,
+            cbuf.d_tiles, cbuf.d_cohort_start, cbuf.d_cohort_cnt);
     } else {
         moe_prefill_bucket_cohort_kernel_cutlass<<<1, 256, 0, stream>>>(
             topk_ids, total_slots, E, small_max, bm_sel, cohort_rows, n_cohorts,
-            g_cbuf.d_cur, g_cbuf.d_counts,
-            g_cbuf.d_small_ids, g_cbuf.d_small_offs, g_cbuf.d_small_cnts,
-            g_cbuf.d_tiles, g_cbuf.d_cohort_start, g_cbuf.d_cohort_cnt);
+            cbuf.d_cur, cbuf.d_counts,
+            cbuf.d_small_ids, cbuf.d_small_offs, cbuf.d_small_cnts,
+            cbuf.d_tiles, cbuf.d_cohort_start, cbuf.d_cohort_cnt);
     }
 
     // v4 reads topk_weights directly in moe_combine_grouped_kernel -> pass nullptr to skip unused gather_wt writes!
     moe_prefill_scatter_kernel_cutlass<<<(total_slots + 255) / 256, 256, 0, stream>>>(
         topk_ids, topk_weights, total_slots, TOP_K, E,
-        g_cbuf.d_cur, gather_idx_scratch, nullptr, g_cbuf.d_slot_to_pos);
+        cbuf.d_cur, gather_idx_scratch, nullptr, cbuf.d_slot_to_pos);
 
     if (qmma_mode) {
         uint8_t* x_grp_fp8 = reinterpret_cast<uint8_t*>(x_grouped_scratch);
@@ -6943,10 +7382,10 @@ void dispatch_moe_prefill_v4_impl(
         uint8_t* inter_sc = inter_fp8 + inter_sc_off;
 
         bool set_persist = false;
-        if (persist_l2 && cohort_rows > 0 && g_cbuf.has_persist && inter_ws_bytes <= g_cbuf.persist_limit) {
+        if (persist_l2 && cohort_rows > 0 && cbuf.has_persist && inter_ws_bytes <= cbuf.persist_limit) {
             size_t cur_lim = 0;
-            if (cudaDeviceGetLimit(&cur_lim, cudaLimitPersistingL2CacheSize) == cudaSuccess && cur_lim < g_cbuf.persist_limit) {
-                cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, g_cbuf.persist_limit);
+            if (allow_resize && cudaDeviceGetLimit(&cur_lim, cudaLimitPersistingL2CacheSize) == cudaSuccess && cur_lim < cbuf.persist_limit) {
+                cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, cbuf.persist_limit);
             }
             cudaStreamAttrValue attr{};
             attr.accessPolicyWindow.base_ptr  = inter_fp8;
@@ -6961,17 +7400,17 @@ void dispatch_moe_prefill_v4_impl(
 
         // Round 7 Bet C: W2 BN=64 (128 threads, 39,168 B SMEM -> 2 CTAs/SM) eliminates GB10 6-N-tile wave tails!
         const bool use_qmma_w2_bn64 = (w2_bn_override == 64) ||
-                                      (w2_bn_override == 0 && g_cbuf.sm_count <= 96);
+                                      (w2_bn_override == 0 && cbuf.sm_count <= 96);
         const int w2_nb_q = use_qmma_w2_bn64 ? ((L + 63) / 64) : w2_nb;
 
         const bool use_kmajor_w2 = (experts.w2_kmajor != nullptr) && (L % 256 == 0) && (H % 32 == 0) && (H <= 4096);
-        uint32_t* tmask_ptr = use_kmajor_w2 ? g_cbuf.d_tile_mask : nullptr;
+        uint32_t* tmask_ptr = use_kmajor_w2 ? cbuf.d_tile_mask : nullptr;
 
-        const bool use_pp = (g_moe_pf_pingpong_ovr != 0) && (cohort_rows > 0) && (n_cohorts >= 2) &&
-                            use_bm96 && use_kmajor_w2 && (get_w2_qmma_bn(g_cbuf.sm_count) == 128) &&
+        const bool use_pp = allow_resize && (g_moe_pf_pingpong_ovr != 0) && (cohort_rows > 0) && (n_cohorts >= 2) &&
+                            use_bm96 && use_kmajor_w2 && (get_w2_qmma_bn(cbuf.sm_count) == 128) &&
                             use_moe_w1_2x4() && pair_epi && ind_a && use_w2_qmma_ctg();
-        const bool use_r10_fast = use_moe_pf_r10_fast() && !use_pp && use_bm96 && use_kmajor_w2 &&
-                                  (get_w2_qmma_bn(g_cbuf.sm_count) == 128) && use_moe_w1_2x4() &&
+        const bool use_r10_fast = allow_resize && use_moe_pf_r10_fast() && !use_pp && use_bm96 && use_kmajor_w2 &&
+                                  (get_w2_qmma_bn(cbuf.sm_count) == 128) && use_moe_w1_2x4() &&
                                   pair_epi && ind_a && use_w2_qmma_ctg() &&
                                   ((H & 127) == 0) && ((L & 127) == 0);
         const int max_tiles_global = std::min(E, total_slots) + (total_slots / bm_sel) + 1;
@@ -6985,13 +7424,13 @@ void dispatch_moe_prefill_v4_impl(
                 cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
                 set_persist = false;
             }
-            g_cbuf.ensure_pp_streams();
+            cbuf.ensure_pp_streams();
             const size_t pp_bytes = 2 * inter_ws_bytes;
             bool pp_persist = false;
-            if (persist_l2 && g_cbuf.has_persist && pp_bytes <= g_cbuf.persist_limit) {
+            if (persist_l2 && cbuf.has_persist && pp_bytes <= cbuf.persist_limit) {
                 size_t cur_lim = 0;
-                if (cudaDeviceGetLimit(&cur_lim, cudaLimitPersistingL2CacheSize) == cudaSuccess && cur_lim < g_cbuf.persist_limit) {
-                    cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, g_cbuf.persist_limit);
+                if (cudaDeviceGetLimit(&cur_lim, cudaLimitPersistingL2CacheSize) == cudaSuccess && cur_lim < cbuf.persist_limit) {
+                    cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, cbuf.persist_limit);
                 }
                 cudaStreamAttrValue attr{};
                 attr.accessPolicyWindow.base_ptr  = inter_fp8;
@@ -6999,171 +7438,171 @@ void dispatch_moe_prefill_v4_impl(
                 attr.accessPolicyWindow.hitRatio  = 1.0f;
                 attr.accessPolicyWindow.hitProp   = cudaAccessPropertyPersisting;
                 attr.accessPolicyWindow.missProp  = cudaAccessPropertyStreaming;
-                if (cudaStreamSetAttribute(g_cbuf.s_w1, cudaStreamAttributeAccessPolicyWindow, &attr) == cudaSuccess) {
-                    cudaStreamSetAttribute(g_cbuf.s_w2, cudaStreamAttributeAccessPolicyWindow, &attr);
+                if (cudaStreamSetAttribute(cbuf.s_w1, cudaStreamAttributeAccessPolicyWindow, &attr) == cudaSuccess) {
+                    cudaStreamSetAttribute(cbuf.s_w2, cudaStreamAttributeAccessPolicyWindow, &attr);
                     pp_persist = true;
                 }
             }
-            NC_CUDA_CHECK(cudaEventRecord(g_cbuf.ev_prep, stream));
-            NC_CUDA_CHECK(cudaStreamWaitEvent(g_cbuf.s_w1, g_cbuf.ev_prep, 0));
-            NC_CUDA_CHECK(cudaStreamWaitEvent(g_cbuf.s_w2, g_cbuf.ev_prep, 0));
+            NC_CUDA_CHECK(cudaEventRecord(cbuf.ev_prep, stream));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(cbuf.s_w1, cbuf.ev_prep, 0));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(cbuf.s_w2, cbuf.ev_prep, 0));
             for (int cid = 0; cid < n_cohorts; ++cid) {
                 int buf = cid & 1;
                 uint8_t* ifp8 = inter_fp8 + static_cast<size_t>(buf) * inter_ws_bytes;
                 uint8_t* isc  = ifp8 + inter_sc_off;
-                const int32_t* d_start = g_cbuf.d_cohort_start + cid;
-                const int32_t* d_cnt   = g_cbuf.d_cohort_cnt + cid;
-                if (cid >= 2) NC_CUDA_CHECK(cudaStreamWaitEvent(g_cbuf.s_w1, g_cbuf.ev_w2[buf], 0));
-                moe_mxfp4_qmma_w1_2x4_k<96, true><<<dim3(w1_nb, w1_ty), 256, 0, g_cbuf.s_w1>>>(
-                    x_pre_fp8, x_pre_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                const int32_t* d_start = cbuf.d_cohort_start + cid;
+                const int32_t* d_cnt   = cbuf.d_cohort_cnt + cid;
+                if (cid >= 2) NC_CUDA_CHECK(cudaStreamWaitEvent(cbuf.s_w1, cbuf.ev_w2[buf], 0));
+                moe_mxfp4_qmma_w1_2x4_k<96, true><<<dim3(w1_nb, w1_ty), 256, 0, cbuf.s_w1>>>(
+                    x_pre_fp8, x_pre_sc, d_start, d_cnt, cbuf.d_tiles,
                     experts.w1_data, experts.w1_scale, ifp8, isc, H, L, clamp_scale, 1.0f / clamp_scale,
                     tmask_ptr, gather_idx_scratch);
-                NC_CUDA_CHECK(cudaEventRecord(g_cbuf.ev_w1[buf], g_cbuf.s_w1));
-                NC_CUDA_CHECK(cudaStreamWaitEvent(g_cbuf.s_w2, g_cbuf.ev_w1[buf], 0));
-                moe_w2_kmajor_qmma_tiles_bn128_k<96, true><<<dim3(L / 128, w2_ty), 256, 0, g_cbuf.s_w2>>>(
-                    ifp8, isc, d_start, d_cnt, g_cbuf.d_tiles,
+                NC_CUDA_CHECK(cudaEventRecord(cbuf.ev_w1[buf], cbuf.s_w1));
+                NC_CUDA_CHECK(cudaStreamWaitEvent(cbuf.s_w2, cbuf.ev_w1[buf], 0));
+                moe_w2_kmajor_qmma_tiles_bn128_k<96, true><<<dim3(L / 128, w2_ty), 256, 0, cbuf.s_w2>>>(
+                    ifp8, isc, d_start, d_cnt, cbuf.d_tiles,
                     experts.w2_kmajor, o_grouped_scratch, L, H, tmask_ptr);
-                NC_CUDA_CHECK(cudaEventRecord(g_cbuf.ev_w2[buf], g_cbuf.s_w2));
+                NC_CUDA_CHECK(cudaEventRecord(cbuf.ev_w2[buf], cbuf.s_w2));
             }
-            NC_CUDA_CHECK(cudaStreamWaitEvent(stream, g_cbuf.ev_w2[(n_cohorts - 1) & 1], 0));
-            NC_CUDA_CHECK(cudaStreamWaitEvent(stream, g_cbuf.ev_w2[(n_cohorts - 2) & 1], 0));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(stream, cbuf.ev_w2[(n_cohorts - 1) & 1], 0));
+            NC_CUDA_CHECK(cudaStreamWaitEvent(stream, cbuf.ev_w2[(n_cohorts - 2) & 1], 0));
             if (pp_persist) {
                 cudaStreamAttrValue attr{}; attr.accessPolicyWindow.num_bytes = 0;
-                cudaStreamSetAttribute(g_cbuf.s_w1, cudaStreamAttributeAccessPolicyWindow, &attr);
-                cudaStreamSetAttribute(g_cbuf.s_w2, cudaStreamAttributeAccessPolicyWindow, &attr);
+                cudaStreamSetAttribute(cbuf.s_w1, cudaStreamAttributeAccessPolicyWindow, &attr);
+                cudaStreamSetAttribute(cbuf.s_w2, cudaStreamAttributeAccessPolicyWindow, &attr);
             }
         } else if (use_r10_fast) {
             for (int cid = 0; cid < n_cohorts; ++cid) {
-                const int32_t* d_start = (cohort_rows > 0) ? (g_cbuf.d_cohort_start + cid) : nullptr;
-                const int32_t* d_cnt   = (cohort_rows > 0) ? (g_cbuf.d_cohort_cnt + cid)   : (g_cbuf.d_counts + 1);
+                const int32_t* d_start = (cohort_rows > 0) ? (cbuf.d_cohort_start + cid) : nullptr;
+                const int32_t* d_cnt   = (cohort_rows > 0) ? (cbuf.d_cohort_cnt + cid)   : (cbuf.d_counts + 1);
                 moe_mxfp4_qmma_w1_2x4_k<96, true, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
-                    x_pre_fp8, x_pre_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                    x_pre_fp8, x_pre_sc, d_start, d_cnt, cbuf.d_tiles,
                     experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale,
                     tmask_ptr, gather_idx_scratch, inter_rows_cap);
                 moe_w2_kmajor_qmma_tiles_bn128_r10_k<96><<<dim3(L / 128, w2_ty), 256, 0, stream>>>(
-                    inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                    inter_fp8, inter_sc, d_start, d_cnt, cbuf.d_tiles,
                     experts.w2_kmajor, o_grouped_scratch, L, H, tmask_ptr, inter_rows_cap);
             }
         } else for (int cid = 0; cid < n_cohorts; ++cid) {
-            const int32_t* d_start = (cohort_rows > 0) ? (g_cbuf.d_cohort_start + cid) : nullptr;
-            const int32_t* d_cnt   = (cohort_rows > 0) ? (g_cbuf.d_cohort_cnt + cid)   : (g_cbuf.d_counts + 1);
+            const int32_t* d_start = (cohort_rows > 0) ? (cbuf.d_cohort_start + cid) : nullptr;
+            const int32_t* d_cnt   = (cohort_rows > 0) ? (cbuf.d_cohort_cnt + cid)   : (cbuf.d_counts + 1);
             if (use_bm96) {
                 const bool use_2x4 = use_moe_w1_2x4() && pair_epi;
                 if (ind_a) {
                     if (use_2x4) {
                         moe_mxfp4_qmma_w1_2x4_k<96, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
-                            x_pre_fp8, x_pre_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                            x_pre_fp8, x_pre_sc, d_start, d_cnt, cbuf.d_tiles,
                             experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale,
                             tmask_ptr, gather_idx_scratch);
                     } else if (pair_epi) {
                         moe_mxfp4_qmma_tiles_kernel_cutlass<96, 128, 8, true, true, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
-                            x_pre_fp8, x_pre_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                            x_pre_fp8, x_pre_sc, d_start, d_cnt, cbuf.d_tiles,
                             experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale,
                             tmask_ptr, gather_idx_scratch);
                     } else {
                         moe_mxfp4_qmma_tiles_kernel_cutlass<96, 128, 8, true, false, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
-                            x_pre_fp8, x_pre_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                            x_pre_fp8, x_pre_sc, d_start, d_cnt, cbuf.d_tiles,
                             experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale,
                             tmask_ptr, gather_idx_scratch);
                     }
                 } else if (use_2x4) {
                     moe_mxfp4_qmma_w1_2x4_k<96, false><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
-                        x_grp_fp8, x_grp_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                        x_grp_fp8, x_grp_sc, d_start, d_cnt, cbuf.d_tiles,
                         experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale,
                         tmask_ptr);
                 } else if (pair_epi) {
                     moe_mxfp4_qmma_tiles_kernel_cutlass<96, 128, 8, true, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
-                        x_grp_fp8, x_grp_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                        x_grp_fp8, x_grp_sc, d_start, d_cnt, cbuf.d_tiles,
                         experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale,
                         tmask_ptr);
                 } else {
                     moe_mxfp4_qmma_tiles_kernel_cutlass<96, 128, 8, true, false><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
-                        x_grp_fp8, x_grp_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                        x_grp_fp8, x_grp_sc, d_start, d_cnt, cbuf.d_tiles,
                         experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale,
                         tmask_ptr);
                 }
                 if (use_kmajor_w2) {
-                    const bool use_bn128 = (get_w2_qmma_bn(g_cbuf.sm_count) == 128) && ((L % 128) == 0);
+                    const bool use_bn128 = (get_w2_qmma_bn(cbuf.sm_count) == 128) && ((L % 128) == 0);
                     if (use_bn128) {
                         if (use_w2_qmma_ctg()) {
                             moe_w2_kmajor_qmma_tiles_bn128_k<96, true><<<dim3(L / 128, w2_ty), 256, 0, stream>>>(
-                                inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                                inter_fp8, inter_sc, d_start, d_cnt, cbuf.d_tiles,
                                 experts.w2_kmajor, o_grouped_scratch, L, H, tmask_ptr);
                         } else {
                             moe_w2_kmajor_qmma_tiles_bn128_k<96, false><<<dim3(L / 128, w2_ty), 256, 0, stream>>>(
-                                inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                                inter_fp8, inter_sc, d_start, d_cnt, cbuf.d_tiles,
                                 experts.w2_kmajor, o_grouped_scratch, L, H, tmask_ptr);
                         }
                     } else if (use_w2_qmma_ctg()) {
                         moe_w2_kmajor_qmma_tiles_kernel_cutlass<96, true><<<dim3(L / 64, w2_ty), 128, 0, stream>>>(
-                            inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                            inter_fp8, inter_sc, d_start, d_cnt, cbuf.d_tiles,
                             experts.w2_kmajor, o_grouped_scratch, L, H, tmask_ptr);
                     } else {
                         moe_w2_kmajor_qmma_tiles_kernel_cutlass<96, false><<<dim3(L / 64, w2_ty), 128, 0, stream>>>(
-                            inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                            inter_fp8, inter_sc, d_start, d_cnt, cbuf.d_tiles,
                             experts.w2_kmajor, o_grouped_scratch, L, H, tmask_ptr);
                     }
                 } else if (use_qmma_w2_bn64) {
                     moe_mxfp4_qmma_tiles_kernel_cutlass<96, 64, 4, false, false><<<dim3(w2_nb_q, w2_ty), 128, 0, stream>>>(
-                        inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                        inter_fp8, inter_sc, d_start, d_cnt, cbuf.d_tiles,
                         experts.w2_data, experts.w2_scale, o_grouped_scratch, nullptr, L, H, 0.0f, 0.0f);
                 } else {
                     moe_mxfp4_qmma_tiles_kernel_cutlass<96, 128, 8, false, false><<<dim3(w2_nb, w2_ty), 256, 0, stream>>>(
-                        inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                        inter_fp8, inter_sc, d_start, d_cnt, cbuf.d_tiles,
                         experts.w2_data, experts.w2_scale, o_grouped_scratch, nullptr, L, H, 0.0f, 0.0f);
                 }
             } else {
                 if (ind_a) {
                     if (pair_epi) {
                         moe_mxfp4_qmma_tiles_kernel_cutlass<64, 128, 8, true, true, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
-                            x_pre_fp8, x_pre_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                            x_pre_fp8, x_pre_sc, d_start, d_cnt, cbuf.d_tiles,
                             experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale,
                             tmask_ptr, gather_idx_scratch);
                     } else {
                         moe_mxfp4_qmma_tiles_kernel_cutlass<64, 128, 8, true, false, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
-                            x_pre_fp8, x_pre_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                            x_pre_fp8, x_pre_sc, d_start, d_cnt, cbuf.d_tiles,
                             experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale,
                             tmask_ptr, gather_idx_scratch);
                     }
                 } else if (pair_epi) {
                     moe_mxfp4_qmma_tiles_kernel_cutlass<64, 128, 8, true, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
-                        x_grp_fp8, x_grp_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                        x_grp_fp8, x_grp_sc, d_start, d_cnt, cbuf.d_tiles,
                         experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale,
                         tmask_ptr);
                 } else {
                     moe_mxfp4_qmma_tiles_kernel_cutlass<64, 128, 8, true, false><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
-                        x_grp_fp8, x_grp_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                        x_grp_fp8, x_grp_sc, d_start, d_cnt, cbuf.d_tiles,
                         experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale,
                         tmask_ptr);
                 }
                 if (use_kmajor_w2) {
-                    const bool use_bn128 = (get_w2_qmma_bn(g_cbuf.sm_count) == 128) && ((L % 128) == 0);
+                    const bool use_bn128 = (get_w2_qmma_bn(cbuf.sm_count) == 128) && ((L % 128) == 0);
                     if (use_bn128) {
                         if (use_w2_qmma_ctg()) {
                             moe_w2_kmajor_qmma_tiles_bn128_k<64, true><<<dim3(L / 128, w2_ty), 256, 0, stream>>>(
-                                inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                                inter_fp8, inter_sc, d_start, d_cnt, cbuf.d_tiles,
                                 experts.w2_kmajor, o_grouped_scratch, L, H, tmask_ptr);
                         } else {
                             moe_w2_kmajor_qmma_tiles_bn128_k<64, false><<<dim3(L / 128, w2_ty), 256, 0, stream>>>(
-                                inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                                inter_fp8, inter_sc, d_start, d_cnt, cbuf.d_tiles,
                                 experts.w2_kmajor, o_grouped_scratch, L, H, tmask_ptr);
                         }
                     } else if (use_w2_qmma_ctg()) {
                         moe_w2_kmajor_qmma_tiles_kernel_cutlass<64, true><<<dim3(L / 64, w2_ty), 128, 0, stream>>>(
-                            inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                            inter_fp8, inter_sc, d_start, d_cnt, cbuf.d_tiles,
                             experts.w2_kmajor, o_grouped_scratch, L, H, tmask_ptr);
                     } else {
                         moe_w2_kmajor_qmma_tiles_kernel_cutlass<64, false><<<dim3(L / 64, w2_ty), 128, 0, stream>>>(
-                            inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                            inter_fp8, inter_sc, d_start, d_cnt, cbuf.d_tiles,
                             experts.w2_kmajor, o_grouped_scratch, L, H, tmask_ptr);
                     }
                 } else if (use_qmma_w2_bn64) {
                     moe_mxfp4_qmma_tiles_kernel_cutlass<64, 64, 4, false, false><<<dim3(w2_nb_q, w2_ty), 128, 0, stream>>>(
-                        inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                        inter_fp8, inter_sc, d_start, d_cnt, cbuf.d_tiles,
                         experts.w2_data, experts.w2_scale, o_grouped_scratch, nullptr, L, H, 0.0f, 0.0f);
                 } else {
                     moe_mxfp4_qmma_tiles_kernel_cutlass<64, 128, 8, false, false><<<dim3(w2_nb, w2_ty), 256, 0, stream>>>(
-                        inter_fp8, inter_sc, d_start, d_cnt, g_cbuf.d_tiles,
+                        inter_fp8, inter_sc, d_start, d_cnt, cbuf.d_tiles,
                         experts.w2_data, experts.w2_scale, o_grouped_scratch, nullptr, L, H, 0.0f, 0.0f);
                 }
             }
@@ -7194,22 +7633,22 @@ void dispatch_moe_prefill_v4_impl(
             const int small_gy = (T >= 1024) ? std::min(max_small, 32) : max_small;
             dim3 gw1((H + WARPS_S - 1) / WARPS_S, small_gy);
             moe_grouped_mxfp4_w1_small_dev_kernel_cutlass<<<gw1, WARPS_S * 32, 0, stream>>>(
-                w1_in, g_cbuf.d_counts + 0,
-                g_cbuf.d_small_ids, g_cbuf.d_small_offs, g_cbuf.d_small_cnts,
+                w1_in, cbuf.d_counts + 0,
+                cbuf.d_small_ids, cbuf.d_small_offs, cbuf.d_small_cnts,
                 experts.w1_data, experts.w1_scale, inter_scratch,
                 H, L, clamp_scale, 1.0f / clamp_scale, w1_gidx);
 
             if (experts.w2_kmajor != nullptr && (L % 256 == 0)) {
                 dim3 gw2_k(L / 256, max_small);
                 moe_w2_kmajor_prefill_small_kernel_cutlass<<<gw2_k, 256, 0, stream>>>(
-                    inter_scratch, g_cbuf.d_counts + 0,
-                    g_cbuf.d_small_ids, g_cbuf.d_small_offs, g_cbuf.d_small_cnts,
+                    inter_scratch, cbuf.d_counts + 0,
+                    cbuf.d_small_ids, cbuf.d_small_offs, cbuf.d_small_cnts,
                     experts.w2_kmajor, o_grouped_scratch, H, L);
             } else {
                 dim3 gw2((L + WARPS_S - 1) / WARPS_S, max_small);
                 moe_grouped_mxfp4_w2_small_dev_kernel_cutlass<<<gw2, WARPS_S * 32, 0, stream>>>(
-                    inter_scratch, g_cbuf.d_counts + 0,
-                    g_cbuf.d_small_ids, g_cbuf.d_small_offs, g_cbuf.d_small_cnts,
+                    inter_scratch, cbuf.d_counts + 0,
+                    cbuf.d_small_ids, cbuf.d_small_offs, cbuf.d_small_cnts,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch,
                     H, L);
             }
@@ -7219,10 +7658,10 @@ void dispatch_moe_prefill_v4_impl(
         const size_t inter_ws_bytes = static_cast<size_t>(inter_rows_cap) * H * sizeof(__nv_bfloat16);
 
         bool set_persist = false;
-        if (persist_l2 && cohort_rows > 0 && g_cbuf.has_persist && inter_ws_bytes <= g_cbuf.persist_limit) {
+        if (persist_l2 && cohort_rows > 0 && cbuf.has_persist && inter_ws_bytes <= cbuf.persist_limit) {
             size_t cur_lim = 0;
-            if (cudaDeviceGetLimit(&cur_lim, cudaLimitPersistingL2CacheSize) == cudaSuccess && cur_lim < g_cbuf.persist_limit) {
-                cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, g_cbuf.persist_limit);
+            if (allow_resize && cudaDeviceGetLimit(&cur_lim, cudaLimitPersistingL2CacheSize) == cudaSuccess && cur_lim < cbuf.persist_limit) {
+                cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, cbuf.persist_limit);
             }
             cudaStreamAttrValue attr{};
             attr.accessPolicyWindow.base_ptr  = inter_scratch;
@@ -7242,40 +7681,40 @@ void dispatch_moe_prefill_v4_impl(
         const bool use_w2_bn64 = (!qmma_mode && pair_epi && use_bm96); // borrow pair_epi flag for Track A W2 BN=64 ablation!
         const int w2_nb_eff = use_w2_bn64 ? ((L + 63) / 64) : w2_nb;
         const bool use_kmajor_w2 = (experts.w2_kmajor != nullptr) && (L % 256 == 0) && (H % 32 == 0) && (H <= 4096);
-        uint32_t* tmask_ptr = use_kmajor_w2 ? g_cbuf.d_tile_mask : nullptr;
+        uint32_t* tmask_ptr = use_kmajor_w2 ? cbuf.d_tile_mask : nullptr;
         for (int cid = 0; cid < n_cohorts; ++cid) {
-            const int32_t* d_start = (cohort_rows > 0) ? (g_cbuf.d_cohort_start + cid) : nullptr;
-            const int32_t* d_cnt   = (cohort_rows > 0) ? (g_cbuf.d_cohort_cnt + cid)   : (g_cbuf.d_counts + 1);
+            const int32_t* d_start = (cohort_rows > 0) ? (cbuf.d_cohort_start + cid) : nullptr;
+            const int32_t* d_cnt   = (cohort_rows > 0) ? (cbuf.d_cohort_cnt + cid)   : (cbuf.d_counts + 1);
             if (use_bm96) {
                 moe_mxfp4_tc_v2_tiles_kernel_cutlass<96, 128, 8, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
-                    w1_in, d_start, d_cnt, g_cbuf.d_tiles,
+                    w1_in, d_start, d_cnt, cbuf.d_tiles,
                     experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale,
                     tmask_ptr, w1_gidx);
                 if (use_kmajor_w2) {
                     moe_w2_kmajor_bf16_tc_tiles_kernel_cutlass<96><<<dim3(L / 128, w2_ty), 256, 0, stream>>>(
-                        inter_scratch, d_start, d_cnt, g_cbuf.d_tiles,
+                        inter_scratch, d_start, d_cnt, cbuf.d_tiles,
                         experts.w2_kmajor, o_grouped_scratch, L, H, tmask_ptr);
                 } else if (use_w2_bn64) {
                     moe_mxfp4_tc_v2_tiles_kernel_cutlass<96, 64, 4, false><<<dim3(w2_nb_eff, w2_ty), 128, 0, stream>>>(
-                        inter_scratch, d_start, d_cnt, g_cbuf.d_tiles,
+                        inter_scratch, d_start, d_cnt, cbuf.d_tiles,
                         experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
                 } else {
                     moe_mxfp4_tc_v2_tiles_kernel_cutlass<96, 128, 8, false><<<dim3(w2_nb, w2_ty), 256, 0, stream>>>(
-                        inter_scratch, d_start, d_cnt, g_cbuf.d_tiles,
+                        inter_scratch, d_start, d_cnt, cbuf.d_tiles,
                         experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
                 }
             } else {
                 moe_mxfp4_tc_v2_tiles_kernel_cutlass<64, 128, 8, true><<<dim3(w1_nb, w1_ty), 256, 0, stream>>>(
-                    w1_in, d_start, d_cnt, g_cbuf.d_tiles,
+                    w1_in, d_start, d_cnt, cbuf.d_tiles,
                     experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale,
                     tmask_ptr, w1_gidx);
                 if (use_kmajor_w2) {
                     moe_w2_kmajor_bf16_tc_tiles_kernel_cutlass<64><<<dim3(L / 128, w2_ty), 256, 0, stream>>>(
-                        inter_scratch, d_start, d_cnt, g_cbuf.d_tiles,
+                        inter_scratch, d_start, d_cnt, cbuf.d_tiles,
                         experts.w2_kmajor, o_grouped_scratch, L, H, tmask_ptr);
                 } else {
                     moe_mxfp4_tc_v2_tiles_kernel_cutlass<64, 128, 8, false><<<dim3(w2_nb, w2_ty), 256, 0, stream>>>(
-                        inter_scratch, d_start, d_cnt, g_cbuf.d_tiles,
+                        inter_scratch, d_start, d_cnt, cbuf.d_tiles,
                         experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
                 }
             }
@@ -7290,10 +7729,10 @@ void dispatch_moe_prefill_v4_impl(
 
     if (fast_glue && L == 768 && TOP_K == 10) {
         moe_combine_grouped_vec8_2x96_k<<<(T + 1) / 2, 192, 0, stream>>>(
-            o_grouped_scratch, g_cbuf.d_slot_to_pos, topk_weights, out_latent, T, L);
+            o_grouped_scratch, cbuf.d_slot_to_pos, topk_weights, out_latent, T, L);
     } else {
         moe_combine_grouped_kernel_cutlass<<<T, 192, 0, stream>>>(
-            o_grouped_scratch, g_cbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
+            o_grouped_scratch, cbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
     }
 }
 } // namespace
@@ -8044,7 +8483,16 @@ void launch_sigmoid_bias_topk(
     cudaStream_t stream,
     bool bias_in_logit_space)
 {
-    if (T <= 0) return;
+    if (T == 0) return;
+    if (T < 0) {
+        throw std::invalid_argument("launch_sigmoid_bias_topk: negative T");
+    }
+    if (top_k != MOE_SUPPORTED_TOP_K || num_experts < top_k || num_experts > 512) {
+        throw std::invalid_argument("launch_sigmoid_bias_topk: require top_k==10 and 10<=num_experts<=512");
+    }
+    if (!logits || !router_bias || !topk_ids || !topk_weights) {
+        throw std::invalid_argument("launch_sigmoid_bias_topk: null required buffer");
+    }
     sigmoid_bias_topk_kernel_cutlass<<<T, 128, 0, stream>>>(
         logits, router_bias, topk_ids, topk_weights, T, num_experts, top_k, routed_scale, bias_in_logit_space);
 }
@@ -8067,10 +8515,14 @@ void launch_moe_mxfp4_latent(
     int32_t* gather_idx_scratch,
     float* gather_wt_scratch,
     bool skip_f32_to_bf16,
-    bool* out_deferred_og10)
+    bool* out_deferred_og10,
+    const MoeDeterministicWorkspace* det_ws)
 {
     if (out_deferred_og10 != nullptr) *out_deferred_og10 = false;
-    if (T <= 0) return;
+    if (T == 0) return;
+    if (T < 0) {
+        throw std::invalid_argument("launch_moe_mxfp4_latent: negative T");
+    }
     if (experts.is_fitq2) {
         launch_moe_fitq2_latent(
             x_latent, topk_ids, topk_weights, experts,
@@ -8081,23 +8533,93 @@ void launch_moe_mxfp4_latent(
             skip_f32_to_bf16, out_deferred_og10);
         return;
     }
-    constexpr int TOP_K = 10;
+    constexpr int TOP_K = MOE_SUPPORTED_TOP_K;
+    if (experts.num_experts < TOP_K || experts.num_experts > 512 ||
+        experts.latent_dim <= 0 || (experts.latent_dim % 32) != 0 ||
+        experts.hidden_dim <= 0 || (experts.hidden_dim % 32) != 0) {
+        throw std::invalid_argument("launch_moe_mxfp4_latent: unsupported MoE shape (require 10<=E<=512, L>0%32==0, H>0%32==0)");
+    }
+    if (!x_latent || !topk_ids || !topk_weights || !inter_scratch ||
+        !experts.w1_data || !experts.w1_scale) {
+        throw std::invalid_argument("launch_moe_mxfp4_latent: null required input/W1 buffer");
+    }
+    const bool det = (det_ws != nullptr);
+    const bool is_grouped_prefill = (T > 32 && x_grouped_scratch && o_grouped_scratch &&
+                                     gather_idx_scratch && gather_wt_scratch);
+    const bool supports_skip_bf16 = det && !is_grouped_prefill;
+    if (skip_f32_to_bf16) {
+        if (!supports_skip_bf16) {
+            throw std::invalid_argument("launch_moe_mxfp4_latent: skip_f32_to_bf16 is not supported on this MoE path");
+        }
+        if (!out_accum_f32) {
+            throw std::invalid_argument("launch_moe_mxfp4_latent: skip_f32_to_bf16 requires non-null out_accum_f32");
+        }
+    } else if (!out_latent) {
+        throw std::invalid_argument("launch_moe_mxfp4_latent: null out_latent when skip_f32_to_bf16 is false");
+    }
+
+    GpuSmallDedupBuf*    det_dedup = nullptr;
+    GpuPrefillCohortBuf* det_cbuf  = nullptr;
+    GpuPrefillBucketBuf* det_pbuf  = nullptr;
+    if (det) {
+        if (!det_ws->enabled) {
+            throw std::invalid_argument("launch_moe_mxfp4_latent: non-null MoeDeterministicWorkspace has enabled=false");
+        }
+        if (experts.latent_dim != 768 && experts.latent_dim != 1536) {
+            throw std::invalid_argument("launch_moe_mxfp4_latent: deterministic mode requires latent_dim in {768, 1536}");
+        }
+        if (T > det_ws->max_tokens) {
+            throw std::runtime_error("launch_moe_mxfp4_latent: T exceeds deterministic workspace max_tokens (no dynamic resize)");
+        }
+        if ((reinterpret_cast<uintptr_t>(x_latent) & 15u) != 0u ||
+            (reinterpret_cast<uintptr_t>(inter_scratch) & 15u) != 0u ||
+            (out_accum_f32 != nullptr && (reinterpret_cast<uintptr_t>(out_accum_f32) & 15u) != 0u) ||
+            (!skip_f32_to_bf16 && (reinterpret_cast<uintptr_t>(out_latent) & 15u) != 0u)) {
+            throw std::invalid_argument("launch_moe_mxfp4_latent: 16-byte alignment required for vectorized buffers");
+        }
+        det_dedup = static_cast<GpuSmallDedupBuf*>(det_ws->dedup_buf);
+        det_cbuf  = static_cast<GpuPrefillCohortBuf*>(det_ws->prefill_cbuf);
+        det_pbuf  = static_cast<GpuPrefillBucketBuf*>(det_ws->prefill_pbuf);
+        if (!det_ws->d_det_split_f32 || !det_ws->d_slot_to_pos || !det_dedup || !det_dedup->d_num_uniq ||
+            !det_cbuf || !det_pbuf) {
+            throw std::runtime_error("launch_moe_mxfp4_latent: deterministic workspace not allocated");
+        }
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != det_ws->device_id) {
+            throw std::runtime_error("launch_moe_mxfp4_latent: deterministic workspace belongs to a different CUDA device");
+        }
+    } else if (!out_accum_f32 && !is_grouped_prefill) {
+        throw std::invalid_argument("launch_moe_mxfp4_latent: null out_accum_f32 on non-deterministic path");
+    }
+    if (T > (std::numeric_limits<int>::max() / TOP_K)) {
+        throw std::overflow_error("launch_moe_mxfp4_latent: T * TOP_K overflow");
+    }
     int total_slots = T * TOP_K;
+    auto check_det_cap = [&](int split_k) {
+        size_t need = 0, p1 = 0;
+        if (!checked_mul_size(static_cast<size_t>(total_slots), static_cast<size_t>(split_k), &p1) ||
+            !checked_mul_size(p1, static_cast<size_t>(experts.latent_dim), &need) ||
+            need > det_ws->cap_floats) {
+            throw std::runtime_error(
+                "launch_moe_mxfp4_latent: deterministic workspace capacity exceeded (must reserve before capture; no dynamic resize)");
+        }
+    };
 
     // Zero-Sync GPU-Only Deduplicated MoE Path (T = 2..32):
     // Eliminates ALL 28 CPU-GPU stream syncs per decode/verify step AND deduplicates
     // hot shared experts across up to R=32 concurrent verify rows (C=16 K=1 / C=32 K=0)!
     if (T >= 2 && T <= 32 && experts.num_experts <= 512) {
-        g_dedup.ensure();
+        GpuSmallDedupBuf& dedup = det ? *det_dedup : g_dedup;
+        if (!det) dedup.ensure();
 
-        int32_t* gtok = gather_idx_scratch ? gather_idx_scratch : g_dedup.d_gtok;
-        float*   gwt  = gather_wt_scratch  ? gather_wt_scratch  : g_dedup.d_gwt;
+        int32_t* gtok = gather_idx_scratch ? gather_idx_scratch : dedup.d_gtok;
+        float*   gwt  = gather_wt_scratch  ? gather_wt_scratch  : dedup.d_gwt;
         const bool use_kmajor = (experts.w2_kmajor != nullptr) &&
                                 ((experts.latent_dim % 256) == 0) &&
                                 ((experts.hidden_dim % 32) == 0) &&
                                 (experts.hidden_dim <= 4096);
-        uint32_t* act_mask    = use_kmajor ? g_dedup.d_act_mask : nullptr;
-        uint8_t*  act_mask_u8 = use_kmajor ? reinterpret_cast<uint8_t*>(g_dedup.d_act_mask) : nullptr;
+        uint32_t* act_mask    = use_kmajor ? dedup.d_act_mask : nullptr;
+        uint8_t*  act_mask_u8 = use_kmajor ? reinterpret_cast<uint8_t*>(dedup.d_act_mask) : nullptr;
 
         // Round 7 Bet A: Flash TP=4 (L=1536, H=1792) switches — Nano 95B (L=768, H=4096) stays 100% untouched!
         static const int env_v7_w2_direct = []() {
@@ -8115,21 +8637,44 @@ void launch_moe_mxfp4_latent(
         const bool want_t4    = want_v7_t4 || want_nano_t4;
         const bool want_v7_t8 = is_flash_1536_1792 && env_v7_moe_tile4 && (T > 8);
 
+        const int det_split_k_small = (use_kmajor && is_flash_1536_1792 && env_v7_w2_direct != 0) ? 14 : (use_kmajor ? 4 : 1);
+        if (!use_kmajor && (!experts.w2_data || !experts.w2_scale)) {
+            throw std::invalid_argument("launch_moe_mxfp4_latent: missing row-major W2 weights on small-batch fallback");
+        }
+        if (det) check_det_cap(det_split_k_small);
+
         // 1. 1-block GPU dedup + zero out_accum_f32 (~2 us parallel warp-scan, ZERO CPU syncs!)
-        moe_dedup_small_batch_kernel_cutlass<<<1, 256, 0, stream>>>(
-            topk_ids, topk_weights,
-            g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
-            gtok, gwt, out_accum_f32, g_moe_small_uniq_counter,
-            T, TOP_K, experts.num_experts, experts.latent_dim,
-            want_t4 ? g_dedup.d_num_t4  : nullptr,
-            want_t4 ? g_dedup.d_t4_ids  : nullptr,
-            want_t4 ? g_dedup.d_t4_offs : nullptr,
-            want_t4 ? g_dedup.d_t4_cnts : nullptr,
-            want_v7_t8 ? g_dedup.d_num_t8  : nullptr,
-            want_v7_t8 ? g_dedup.d_t8_ids  : nullptr,
-            want_v7_t8 ? g_dedup.d_t8_offs : nullptr,
-            want_v7_t8 ? g_dedup.d_t8_cnts : nullptr,
-            is_nano_768_4096 ? g_moe_stats_ptr : nullptr);
+        if (det) {
+            moe_dedup_small_batch_kernel_cutlass<true><<<1, 256, 0, stream>>>(
+                topk_ids, topk_weights,
+                dedup.d_num_uniq, dedup.d_ids, dedup.d_offs, dedup.d_cnts,
+                gtok, gwt, out_accum_f32, g_moe_small_uniq_counter,
+                T, TOP_K, experts.num_experts, experts.latent_dim,
+                want_v7_t4 ? dedup.d_num_t4  : nullptr,
+                want_v7_t4 ? dedup.d_t4_ids  : nullptr,
+                want_v7_t4 ? dedup.d_t4_offs : nullptr,
+                want_v7_t4 ? dedup.d_t4_cnts : nullptr,
+                want_v7_t8 ? dedup.d_num_t8  : nullptr,
+                want_v7_t8 ? dedup.d_t8_ids  : nullptr,
+                want_v7_t8 ? dedup.d_t8_offs : nullptr,
+                want_v7_t8 ? dedup.d_t8_cnts : nullptr,
+                nullptr, nullptr, det_ws->d_slot_to_pos);
+        } else {
+            moe_dedup_small_batch_kernel_cutlass<false><<<1, 256, 0, stream>>>(
+                topk_ids, topk_weights,
+                dedup.d_num_uniq, dedup.d_ids, dedup.d_offs, dedup.d_cnts,
+                gtok, gwt, out_accum_f32, g_moe_small_uniq_counter,
+                T, TOP_K, experts.num_experts, experts.latent_dim,
+                want_t4 ? dedup.d_num_t4  : nullptr,
+                want_t4 ? dedup.d_t4_ids  : nullptr,
+                want_t4 ? dedup.d_t4_offs : nullptr,
+                want_t4 ? dedup.d_t4_cnts : nullptr,
+                want_v7_t8 ? dedup.d_num_t8  : nullptr,
+                want_v7_t8 ? dedup.d_t8_ids  : nullptr,
+                want_v7_t8 ? dedup.d_t8_offs : nullptr,
+                want_v7_t8 ? dedup.d_t8_cnts : nullptr,
+                is_nano_768_4096 ? g_moe_stats_ptr : nullptr);
+        }
 
         // 2. Deduplicated W1 + clamped_relu2(16.0): single-launch monolithic with cnt==1 & cnt==2 fast paths!
         static const bool env_w1_flash1536 = []() {
@@ -8142,23 +8687,23 @@ void launch_moe_mxfp4_latent(
             if (T <= 4) {
                 size_t smem_w1 = static_cast<size_t>(T) * 1536 * sizeof(__nv_bfloat16);
                 moe_grouped_mxfp4_w1_dedup_flash1536_kernel_cutlass<4><<<grid_w1, 256, smem_w1, stream>>>(
-                    x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+                    x_latent, dedup.d_num_uniq, dedup.d_ids, dedup.d_offs, dedup.d_cnts,
                     gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                     experts.hidden_dim, clamp_scale, 1.0f / clamp_scale, act_mask);
             } else if (T <= 8 || want_v7_t8) {
                 size_t smem_w1 = static_cast<size_t>(std::min(T, 8)) * 1536 * sizeof(__nv_bfloat16);
                 moe_grouped_mxfp4_w1_dedup_flash1536_kernel_cutlass<8><<<grid_w1, 256, smem_w1, stream>>>(
                     x_latent,
-                    want_v7_t8 ? g_dedup.d_num_t8  : g_dedup.d_num_uniq,
-                    want_v7_t8 ? g_dedup.d_t8_ids  : g_dedup.d_ids,
-                    want_v7_t8 ? g_dedup.d_t8_offs : g_dedup.d_offs,
-                    want_v7_t8 ? g_dedup.d_t8_cnts : g_dedup.d_cnts,
+                    want_v7_t8 ? dedup.d_num_t8  : dedup.d_num_uniq,
+                    want_v7_t8 ? dedup.d_t8_ids  : dedup.d_ids,
+                    want_v7_t8 ? dedup.d_t8_offs : dedup.d_offs,
+                    want_v7_t8 ? dedup.d_t8_cnts : dedup.d_cnts,
                     gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                     experts.hidden_dim, clamp_scale, 1.0f / clamp_scale, act_mask);
             } else {
                 size_t smem_w1 = static_cast<size_t>(T) * 1536 * sizeof(__nv_bfloat16);
                 static bool s_m16_attr = false;
-                if (!s_m16_attr) {
+                if (!det && !s_m16_attr) {
                     cudaFuncSetAttribute(moe_grouped_mxfp4_w1_dedup_flash1536_kernel_cutlass<16>,
                         cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
                     cudaFuncSetAttribute(moe_grouped_mxfp4_w1_dedup_flash1536_kernel_cutlass<16>,
@@ -8166,7 +8711,7 @@ void launch_moe_mxfp4_latent(
                     s_m16_attr = true;
                 }
                 moe_grouped_mxfp4_w1_dedup_flash1536_kernel_cutlass<16><<<grid_w1, 256, smem_w1, stream>>>(
-                    x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+                    x_latent, dedup.d_num_uniq, dedup.d_ids, dedup.d_offs, dedup.d_cnts,
                     gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                     experts.hidden_dim, clamp_scale, 1.0f / clamp_scale, act_mask);
             }
@@ -8252,18 +8797,72 @@ void launch_moe_mxfp4_latent(
             auto* w1_kernel = single_pass_k ? moe_grouped_mxfp4_w1_dedup_kernel<true>
                                             : moe_grouped_mxfp4_w1_dedup_kernel<false>;
             w1_kernel<<<grid_w1, WARPS_W1 * 32, smem_w1, stream>>>(
-                x_latent, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+                x_latent, dedup.d_num_uniq, dedup.d_ids, dedup.d_offs, dedup.d_cnts,
                 gtok, experts.w1_data, experts.w1_scale, inter_scratch,
                 experts.hidden_dim, experts.latent_dim, clamp_scale, 1.0f / clamp_scale,
                 act_mask_u8);
         }
 
-        // 3. Deduplicated W2 + weighted FP32 atomicAdd:
+        // 3. Deduplicated W2 + weighted FP32 reduction (atomicAdd by default; fixed-order split-reduce when deterministic):
+        if (det) {
+            if (use_kmajor && is_flash_1536_1792 && env_v7_w2_direct != 0) {
+                const int32_t* w2_nu   = want_v7_t4 ? dedup.d_num_t4  : dedup.d_num_uniq;
+                const int32_t* w2_ids  = want_v7_t4 ? dedup.d_t4_ids  : dedup.d_ids;
+                const int32_t* w2_offs = want_v7_t4 ? dedup.d_t4_offs : dedup.d_offs;
+                const int32_t* w2_cnts = want_v7_t4 ? dedup.d_t4_cnts : dedup.d_cnts;
+                if (env_v7_w2_direct == 2) {
+                    dim3 grid_w2(28, total_slots);
+                    moe_w2_kmajor_sparse_dedup_direct_4out_kernel_cutlass<6, 14, 4, true><<<grid_w2, 192, 0, stream>>>(
+                        inter_scratch, act_mask, w2_nu, w2_ids, w2_offs, w2_cnts,
+                        gtok, gwt, experts.w2_kmajor, out_accum_f32,
+                        experts.hidden_dim, experts.latent_dim, det_ws->d_det_split_f32);
+                } else {
+                    dim3 grid_w2(14, total_slots);
+                    moe_w2_kmajor_sparse_dedup_direct_8out_kernel_cutlass<6, 14, 4, true><<<grid_w2, 192, 0, stream>>>(
+                        inter_scratch, act_mask, w2_nu, w2_ids, w2_offs, w2_cnts,
+                        gtok, gwt, experts.w2_kmajor, out_accum_f32,
+                        experts.hidden_dim, experts.latent_dim, det_ws->d_det_split_f32);
+                }
+            } else if (use_kmajor) {
+                const int num_stripes = experts.latent_dim >> 8;
+                dim3 grid_w2(num_stripes * det_split_k_small, total_slots);
+                if (T <= 4) {
+                    moe_w2_kmajor_sparse_dedup_kernel_cutlass<4, 256, true, true><<<grid_w2, 256, 0, stream>>>(
+                        inter_scratch, act_mask, dedup.d_num_uniq, dedup.d_ids, dedup.d_offs, dedup.d_cnts,
+                        gtok, gwt, experts.w2_kmajor, out_accum_f32,
+                        experts.hidden_dim, experts.latent_dim, det_split_k_small, det_ws->d_det_split_f32);
+                } else if (T <= 16) {
+                    moe_w2_kmajor_sparse_dedup_kernel_cutlass<16, 256, true, true><<<grid_w2, 256, 0, stream>>>(
+                        inter_scratch, act_mask, dedup.d_num_uniq, dedup.d_ids, dedup.d_offs, dedup.d_cnts,
+                        gtok, gwt, experts.w2_kmajor, out_accum_f32,
+                        experts.hidden_dim, experts.latent_dim, det_split_k_small, det_ws->d_det_split_f32);
+                } else {
+                    moe_w2_kmajor_sparse_dedup_kernel_cutlass<32, 256, true, true><<<grid_w2, 256, 0, stream>>>(
+                        inter_scratch, act_mask, dedup.d_num_uniq, dedup.d_ids, dedup.d_offs, dedup.d_cnts,
+                        gtok, gwt, experts.w2_kmajor, out_accum_f32,
+                        experts.hidden_dim, experts.latent_dim, det_split_k_small, det_ws->d_det_split_f32);
+                }
+            } else {
+                constexpr int WARPS_W2 = 8;
+                dim3 grid_w2((experts.latent_dim + WARPS_W2 - 1) / WARPS_W2, total_slots);
+                moe_grouped_mxfp4_w2_dedup_accum_kernel_cutlass<true><<<grid_w2, WARPS_W2 * 32, 0, stream>>>(
+                    inter_scratch, dedup.d_num_uniq, dedup.d_ids, dedup.d_offs, dedup.d_cnts,
+                    gtok, gwt, experts.w2_data, experts.w2_scale, out_accum_f32,
+                    experts.hidden_dim, experts.latent_dim, det_ws->d_det_split_f32);
+            }
+            dim3 grid_comb((experts.latent_dim + 255) / 256, T);
+            moe_combine_split_f32_kernel<<<grid_comb, 256, 0, stream>>>(
+                det_ws->d_det_split_f32, det_ws->d_slot_to_pos, topk_ids, topk_weights,
+                out_accum_f32, out_latent, T, TOP_K, experts.num_experts, det_split_k_small,
+                experts.latent_dim, skip_f32_to_bf16);
+            return;
+        }
+
         if (use_kmajor && is_flash_1536_1792 && env_v7_w2_direct != 0) {
-            const int32_t* w2_nu   = want_v7_t4 ? g_dedup.d_num_t4  : g_dedup.d_num_uniq;
-            const int32_t* w2_ids  = want_v7_t4 ? g_dedup.d_t4_ids  : g_dedup.d_ids;
-            const int32_t* w2_offs = want_v7_t4 ? g_dedup.d_t4_offs : g_dedup.d_offs;
-            const int32_t* w2_cnts = want_v7_t4 ? g_dedup.d_t4_cnts : g_dedup.d_cnts;
+            const int32_t* w2_nu   = want_v7_t4 ? dedup.d_num_t4  : dedup.d_num_uniq;
+            const int32_t* w2_ids  = want_v7_t4 ? dedup.d_t4_ids  : dedup.d_ids;
+            const int32_t* w2_offs = want_v7_t4 ? dedup.d_t4_offs : dedup.d_offs;
+            const int32_t* w2_cnts = want_v7_t4 ? dedup.d_t4_cnts : dedup.d_cnts;
             if (env_v7_w2_direct == 2) {
                 dim3 grid_w2(28, total_slots);
                 moe_w2_kmajor_sparse_dedup_direct_4out_kernel_cutlass<6, 14, 4><<<grid_w2, 192, 0, stream>>>(
@@ -8320,34 +8919,34 @@ void launch_moe_mxfp4_latent(
             if (wc_on) {
                 if (T <= 4) {
                     moe_w2_kmajor_sparse_dedup_kernel_cutlass<4, 128, true><<<grid_w2, 256, 0, stream>>>(
-                        inter_scratch, act_mask, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+                        inter_scratch, act_mask, dedup.d_num_uniq, dedup.d_ids, dedup.d_offs, dedup.d_cnts,
                         gtok, gwt, experts.w2_kmajor, out_accum_f32,
                         experts.hidden_dim, experts.latent_dim, split_k);
                 } else if (T <= 16) {
                     moe_w2_kmajor_sparse_dedup_kernel_cutlass<16, 128, true><<<grid_w2, 256, 0, stream>>>(
-                        inter_scratch, act_mask, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+                        inter_scratch, act_mask, dedup.d_num_uniq, dedup.d_ids, dedup.d_offs, dedup.d_cnts,
                         gtok, gwt, experts.w2_kmajor, out_accum_f32,
                         experts.hidden_dim, experts.latent_dim, split_k);
                 } else {
                     moe_w2_kmajor_sparse_dedup_kernel_cutlass<32, 128, true><<<grid_w2, 256, 0, stream>>>(
-                        inter_scratch, act_mask, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+                        inter_scratch, act_mask, dedup.d_num_uniq, dedup.d_ids, dedup.d_offs, dedup.d_cnts,
                         gtok, gwt, experts.w2_kmajor, out_accum_f32,
                         experts.hidden_dim, experts.latent_dim, split_k);
                 }
             } else {
                 if (T <= 4) {
                     moe_w2_kmajor_sparse_dedup_kernel_cutlass<4, 256, false><<<grid_w2, 256, 0, stream>>>(
-                        inter_scratch, act_mask, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+                        inter_scratch, act_mask, dedup.d_num_uniq, dedup.d_ids, dedup.d_offs, dedup.d_cnts,
                         gtok, gwt, experts.w2_kmajor, out_accum_f32,
                         experts.hidden_dim, experts.latent_dim, split_k);
                 } else if (T <= 16) {
                     moe_w2_kmajor_sparse_dedup_kernel_cutlass<16, 256, false><<<grid_w2, 256, 0, stream>>>(
-                        inter_scratch, act_mask, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+                        inter_scratch, act_mask, dedup.d_num_uniq, dedup.d_ids, dedup.d_offs, dedup.d_cnts,
                         gtok, gwt, experts.w2_kmajor, out_accum_f32,
                         experts.hidden_dim, experts.latent_dim, split_k);
                 } else {
                     moe_w2_kmajor_sparse_dedup_kernel_cutlass<32, 256, false><<<grid_w2, 256, 0, stream>>>(
-                        inter_scratch, act_mask, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+                        inter_scratch, act_mask, dedup.d_num_uniq, dedup.d_ids, dedup.d_offs, dedup.d_cnts,
                         gtok, gwt, experts.w2_kmajor, out_accum_f32,
                         experts.hidden_dim, experts.latent_dim, split_k);
                 }
@@ -8355,8 +8954,8 @@ void launch_moe_mxfp4_latent(
         } else {
             constexpr int WARPS_W2 = 8;
             dim3 grid_w2((experts.latent_dim + WARPS_W2 - 1) / WARPS_W2, total_slots);
-            moe_grouped_mxfp4_w2_dedup_accum_kernel_cutlass<<<grid_w2, WARPS_W2 * 32, 0, stream>>>(
-                inter_scratch, g_dedup.d_num_uniq, g_dedup.d_ids, g_dedup.d_offs, g_dedup.d_cnts,
+            moe_grouped_mxfp4_w2_dedup_accum_kernel_cutlass<false><<<grid_w2, WARPS_W2 * 32, 0, stream>>>(
+                inter_scratch, dedup.d_num_uniq, dedup.d_ids, dedup.d_offs, dedup.d_cnts,
                 gtok, gwt, experts.w2_data, experts.w2_scale, out_accum_f32,
                 experts.hidden_dim, experts.latent_dim);
         }
@@ -8421,68 +9020,46 @@ void launch_moe_mxfp4_latent(
             return e ? std::atoi(e) : 4;
         }();
 
-        const bool must_use_v4 = (experts.w2_data == nullptr); // K-major single-copy layout has no row-major w2_data
-        if ((must_use_v4 || (env_moe_compact && (env_moe_qmma || env_moe_v2 == 4))) && (L % 128 == 0) && (H % 128 == 0)) {
+        const bool has_rowmajor_w2 = (experts.w2_data != nullptr && experts.w2_scale != nullptr);
+        const bool can_kmajor_w2   = (experts.w2_kmajor != nullptr) && (L % 256 == 0) && (H % 32 == 0) && (H <= 4096);
+        const bool must_use_v4     = !has_rowmajor_w2; // K-major single-copy layout has no row-major w2_data/w2_scale
+        const bool select_v4       = (must_use_v4 || (env_moe_compact && (env_moe_qmma || env_moe_v2 == 4)))
+                                     && (L % 128 == 0) && (H % 128 == 0);
+        if (select_v4) {
+            if (!can_kmajor_w2 && !has_rowmajor_w2) {
+                throw std::invalid_argument("launch_moe_mxfp4_latent: missing W2 weights on grouped prefill v4 path");
+            }
+            GpuPrefillCohortBuf& cbuf = det ? *det_cbuf : g_cbuf;
             dispatch_moe_prefill_v4_impl(
                 x_latent, topk_ids, topk_weights, experts, inter_scratch, out_latent,
                 x_grouped_scratch, o_grouped_scratch, gather_idx_scratch, gather_wt_scratch,
                 T, clamp_scale, env_moe_qmma, env_moe_pair_epi, env_moe_cohort_rows,
-                env_moe_persist_l2 && g_moe_allow_persist_l2, stream, env_moe_w2_bn);
+                env_moe_persist_l2 && g_moe_allow_persist_l2, stream, env_moe_w2_bn,
+                cbuf, /*allow_resize=*/!det);
             return;
         }
-
-        struct GpuPrefillBucketBuf {
-            int cap_slots = 0;
-            int cap_tiles = 0;
-            int32_t*       d_cur         = nullptr; // [512]
-            int32_t*       d_counts      = nullptr; // [4]: small, t64/n_tc, t32, t16
-            int32_t*       d_small_ids   = nullptr; // [512]
-            int32_t*       d_small_offs  = nullptr; // [512]
-            int32_t*       d_small_cnts  = nullptr; // [512]
-            int32_t*       d_slot_to_pos = nullptr; // [cap_slots]
-            MoeTcTile*     d_t64         = nullptr; // [cap_tiles]
-            MoeTcTile*     d_t32         = nullptr; // [512]
-            MoeTcTile*     d_t16         = nullptr; // [512]
-            MoeExpertSpan* d_tc_spans    = nullptr; // [512]
-            void ensure(int slots) {
-                if (!d_cur) {
-                    NC_CUDA_CHECK(cudaMalloc(&d_cur,        512 * sizeof(int32_t)));
-                    NC_CUDA_CHECK(cudaMalloc(&d_counts,     4 * sizeof(int32_t)));
-                    NC_CUDA_CHECK(cudaMalloc(&d_small_ids,  512 * sizeof(int32_t)));
-                    NC_CUDA_CHECK(cudaMalloc(&d_small_offs, 512 * sizeof(int32_t)));
-                    NC_CUDA_CHECK(cudaMalloc(&d_small_cnts, 512 * sizeof(int32_t)));
-                    NC_CUDA_CHECK(cudaMalloc(&d_t32,        512 * sizeof(MoeTcTile)));
-                    NC_CUDA_CHECK(cudaMalloc(&d_t16,        512 * sizeof(MoeTcTile)));
-                    NC_CUDA_CHECK(cudaMalloc(&d_tc_spans,   512 * sizeof(MoeExpertSpan)));
-                }
-                if (slots > cap_slots) {
-                    if (d_slot_to_pos) cudaFree(d_slot_to_pos);
-                    cap_slots = std::max(slots, 65536);
-                    NC_CUDA_CHECK(cudaMalloc(&d_slot_to_pos, cap_slots * sizeof(int32_t)));
-                }
-                int need_t64 = (slots / 33) + 512;
-                if (need_t64 > cap_tiles) {
-                    if (d_t64) cudaFree(d_t64);
-                    cap_tiles = std::max(need_t64, 4096);
-                    NC_CUDA_CHECK(cudaMalloc(&d_t64, cap_tiles * sizeof(MoeTcTile)));
-                }
-            }
-        };
-        static GpuPrefillBucketBuf g_pbuf;
-        g_pbuf.ensure(total_slots);
+        if (!has_rowmajor_w2) {
+            throw std::invalid_argument("launch_moe_mxfp4_latent: missing row-major W2 weights on grouped prefill path");
+        }
+        GpuPrefillBucketBuf& pbuf = det ? *det_pbuf : g_pbuf;
+        if (det) {
+            pbuf.check_capacity_no_resize(total_slots);
+        } else {
+            pbuf.ensure(total_slots);
+        }
 
         if (env_moe_qmma && (L % 128 == 0) && (H % 128 == 0)) {
             // Bet 1B Experimental Path: Native Blackwell QMMA.SF.16832 (E4M3 x E2M1)
             // Zero extra VRAM: reuses x_grouped_scratch and inter_scratch for FP8 + UE8M0 scales!
             moe_prefill_bucket_v2_kernel_cutlass<<<1, 256, 0, stream>>>(
                 topk_ids, total_slots, E, 0,
-                g_pbuf.d_cur, g_pbuf.d_counts,
-                g_pbuf.d_small_ids, g_pbuf.d_small_offs, g_pbuf.d_small_cnts,
-                g_pbuf.d_tc_spans);
+                pbuf.d_cur, pbuf.d_counts,
+                pbuf.d_small_ids, pbuf.d_small_offs, pbuf.d_small_cnts,
+                pbuf.d_tc_spans);
 
             moe_prefill_scatter_kernel_cutlass<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                 topk_ids, topk_weights, total_slots, TOP_K, E,
-                g_pbuf.d_cur, gather_idx_scratch, gather_wt_scratch, g_pbuf.d_slot_to_pos);
+                pbuf.d_cur, gather_idx_scratch, gather_wt_scratch, pbuf.d_slot_to_pos);
 
             // Layout inside x_grouped_scratch (size = total_slots * L * 2 bytes):
             //   [0 .. total_slots*L)                          : grouped_x_fp8  (1x slots*L bytes)
@@ -8521,7 +9098,7 @@ void launch_moe_mxfp4_latent(
             // Emit ALL c > 0 into d_tc_spans when using QMMA (zero separate small launch, 100% uniform!).
             // Let's do that cleanly by checking d_counts[0] == 0 via passing small_max = 0? We'll make bucket_v2 take `small_max`!
             static bool s_qmma_carveout = false;
-            if (!s_qmma_carveout) {
+            if (!det && !s_qmma_carveout) {
                 cudaFuncSetAttribute(moe_mxfp4_qmma_kernel_cutlass<64, 128, 8, true>,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(moe_mxfp4_qmma_kernel_cutlass<64, 128, 8, false>,
@@ -8541,21 +9118,21 @@ void launch_moe_mxfp4_latent(
 
             if (use_bm96) {
                 moe_mxfp4_qmma_kernel_cutlass<96, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
-                    x_grp_fp8, x_grp_sc, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
+                    x_grp_fp8, x_grp_sc, pbuf.d_counts + 1, pbuf.d_tc_spans,
                     experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale);
                 moe_mxfp4_qmma_kernel_cutlass<96, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
-                    inter_fp8, inter_sc, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
+                    inter_fp8, inter_sc, pbuf.d_counts + 1, pbuf.d_tc_spans,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch, nullptr, L, H, 0.0f, 0.0f);
             } else {
                 moe_mxfp4_qmma_kernel_cutlass<64, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
-                    x_grp_fp8, x_grp_sc, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
+                    x_grp_fp8, x_grp_sc, pbuf.d_counts + 1, pbuf.d_tc_spans,
                     experts.w1_data, experts.w1_scale, inter_fp8, inter_sc, H, L, clamp_scale, 1.0f / clamp_scale);
                 moe_mxfp4_qmma_kernel_cutlass<64, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
-                    inter_fp8, inter_sc, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
+                    inter_fp8, inter_sc, pbuf.d_counts + 1, pbuf.d_tc_spans,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch, nullptr, L, H, 0.0f, 0.0f);
             }
             moe_combine_grouped_kernel_cutlass<<<T, 192, 0, stream>>>(
-                o_grouped_scratch, g_pbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
+                o_grouped_scratch, pbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
             return;
         }
 
@@ -8563,14 +9140,14 @@ void launch_moe_mxfp4_latent(
             // 1. Unified 2-bucket histogram (small <= 8 vs TC > 8)
             moe_prefill_bucket_v2_kernel_cutlass<<<1, 256, 0, stream>>>(
                 topk_ids, total_slots, E, MOE_SMALL_MAX_M,
-                g_pbuf.d_cur, g_pbuf.d_counts,
-                g_pbuf.d_small_ids, g_pbuf.d_small_offs, g_pbuf.d_small_cnts,
-                g_pbuf.d_tc_spans);
+                pbuf.d_cur, pbuf.d_counts,
+                pbuf.d_small_ids, pbuf.d_small_offs, pbuf.d_small_cnts,
+                pbuf.d_tc_spans);
 
             // 2. Parallel scatter + contiguous gather of x_latent
             moe_prefill_scatter_kernel_cutlass<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                 topk_ids, topk_weights, total_slots, TOP_K, E,
-                g_pbuf.d_cur, gather_idx_scratch, gather_wt_scratch, g_pbuf.d_slot_to_pos);
+                pbuf.d_cur, gather_idx_scratch, gather_wt_scratch, pbuf.d_slot_to_pos);
 
             moe_gather_latent_kernel_cutlass<<<total_slots, 128, 0, stream>>>(
                 x_latent, gather_idx_scratch, x_grouped_scratch, total_slots, L);
@@ -8581,22 +9158,22 @@ void launch_moe_mxfp4_latent(
                 constexpr int WARPS_S = 4;
                 dim3 gw1((H + WARPS_S - 1) / WARPS_S, max_small);
                 moe_grouped_mxfp4_w1_small_dev_kernel_cutlass<<<gw1, WARPS_S * 32, 0, stream>>>(
-                    x_grouped_scratch, g_pbuf.d_counts + 0,
-                    g_pbuf.d_small_ids, g_pbuf.d_small_offs, g_pbuf.d_small_cnts,
+                    x_grouped_scratch, pbuf.d_counts + 0,
+                    pbuf.d_small_ids, pbuf.d_small_offs, pbuf.d_small_cnts,
                     experts.w1_data, experts.w1_scale, inter_scratch,
                     H, L, clamp_scale, 1.0f / clamp_scale);
 
                 dim3 gw2((L + WARPS_S - 1) / WARPS_S, max_small);
                 moe_grouped_mxfp4_w2_small_dev_kernel_cutlass<<<gw2, WARPS_S * 32, 0, stream>>>(
-                    inter_scratch, g_pbuf.d_counts + 0,
-                    g_pbuf.d_small_ids, g_pbuf.d_small_offs, g_pbuf.d_small_cnts,
+                    inter_scratch, pbuf.d_counts + 0,
+                    pbuf.d_small_ids, pbuf.d_small_offs, pbuf.d_small_cnts,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch,
                     H, L);
             }
 
             // 4. Unified Expert-Major 2-Stage cp.async BK_W=128 LUT+HMUL2 Direct TC (1 launch each for W1 & W2!)
             static bool s_v2_carveout = false;
-            if (!s_v2_carveout) {
+            if (!det && !s_v2_carveout) {
                 cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel_cutlass<64, 128, 8, true>,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(moe_mxfp4_tc_v2_kernel_cutlass<64, 128, 8, false>,
@@ -8620,44 +9197,44 @@ void launch_moe_mxfp4_latent(
 
             if (eff_mode >= 3) {
                 moe_mxfp4_tc_v2_kernel_cutlass<96, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
-                    x_grouped_scratch, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
+                    x_grouped_scratch, pbuf.d_counts + 1, pbuf.d_tc_spans,
                     experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale);
                 moe_mxfp4_tc_v2_kernel_cutlass<96, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
-                    inter_scratch, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
+                    inter_scratch, pbuf.d_counts + 1, pbuf.d_tc_spans,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
             } else if (eff_mode == 2) {
                 moe_mxfp4_tc_v2_kernel_cutlass<80, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
-                    x_grouped_scratch, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
+                    x_grouped_scratch, pbuf.d_counts + 1, pbuf.d_tc_spans,
                     experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale);
                 moe_mxfp4_tc_v2_kernel_cutlass<80, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
-                    inter_scratch, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
+                    inter_scratch, pbuf.d_counts + 1, pbuf.d_tc_spans,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
             } else {
                 moe_mxfp4_tc_v2_kernel_cutlass<64, 128, 8, true><<<dim3(m_sub_grid, w1_nb, max_tc_e), 256, 0, stream>>>(
-                    x_grouped_scratch, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
+                    x_grouped_scratch, pbuf.d_counts + 1, pbuf.d_tc_spans,
                     experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale);
                 moe_mxfp4_tc_v2_kernel_cutlass<64, 128, 8, false><<<dim3(m_sub_grid, w2_nb, max_tc_e), 256, 0, stream>>>(
-                    inter_scratch, g_pbuf.d_counts + 1, g_pbuf.d_tc_spans,
+                    inter_scratch, pbuf.d_counts + 1, pbuf.d_tc_spans,
                     experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
             }
 
             // 5. Zero-atomic deterministic FP32 weighted top-10 combine directly into out_latent [T, 768]!
             moe_combine_grouped_kernel_cutlass<<<T, 192, 0, stream>>>(
-                o_grouped_scratch, g_pbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
+                o_grouped_scratch, pbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
             return;
         }
 
         // 1. GPU-only 512-bin histogram + prefix scan + mixed-tile (small/64/32/16) emission (ZERO CPU sync!)
         moe_prefill_bucket_tiles_kernel_cutlass<<<1, 256, 0, stream>>>(
             topk_ids, total_slots, E,
-            g_pbuf.d_cur, g_pbuf.d_counts,
-            g_pbuf.d_small_ids, g_pbuf.d_small_offs, g_pbuf.d_small_cnts,
-            g_pbuf.d_t64, g_pbuf.d_t32, g_pbuf.d_t16);
+            pbuf.d_cur, pbuf.d_counts,
+            pbuf.d_small_ids, pbuf.d_small_offs, pbuf.d_small_cnts,
+            pbuf.d_t64, pbuf.d_t32, pbuf.d_t16);
 
         // 2. Parallel scatter + contiguous gather of x_latent
         moe_prefill_scatter_kernel_cutlass<<<(total_slots + 255) / 256, 256, 0, stream>>>(
             topk_ids, topk_weights, total_slots, TOP_K, E,
-            g_pbuf.d_cur, gather_idx_scratch, gather_wt_scratch, g_pbuf.d_slot_to_pos);
+            pbuf.d_cur, gather_idx_scratch, gather_wt_scratch, pbuf.d_slot_to_pos);
 
         moe_gather_latent_kernel_cutlass<<<total_slots, 128, 0, stream>>>(
             x_latent, gather_idx_scratch, x_grouped_scratch, total_slots, L);
@@ -8670,15 +9247,15 @@ void launch_moe_mxfp4_latent(
             const int small_gy = (T >= 1024) ? std::min(max_small, 32) : max_small;
             dim3 gw1((H + WARPS_S - 1) / WARPS_S, small_gy);
             moe_grouped_mxfp4_w1_small_dev_kernel_cutlass<<<gw1, WARPS_S * 32, 0, stream>>>(
-                x_grouped_scratch, g_pbuf.d_counts + 0,
-                g_pbuf.d_small_ids, g_pbuf.d_small_offs, g_pbuf.d_small_cnts,
+                x_grouped_scratch, pbuf.d_counts + 0,
+                pbuf.d_small_ids, pbuf.d_small_offs, pbuf.d_small_cnts,
                 experts.w1_data, experts.w1_scale, inter_scratch,
                 H, L, clamp_scale, 1.0f / clamp_scale);
 
             dim3 gw2((L + WARPS_S - 1) / WARPS_S, max_small);
             moe_grouped_mxfp4_w2_small_dev_kernel_cutlass<<<gw2, WARPS_S * 32, 0, stream>>>(
-                inter_scratch, g_pbuf.d_counts + 0,
-                g_pbuf.d_small_ids, g_pbuf.d_small_offs, g_pbuf.d_small_cnts,
+                inter_scratch, pbuf.d_counts + 0,
+                pbuf.d_small_ids, pbuf.d_small_offs, pbuf.d_small_cnts,
                 experts.w2_data, experts.w2_scale, o_grouped_scratch,
                 H, L);
         }
@@ -8686,7 +9263,7 @@ void launch_moe_mxfp4_latent(
         // 4. Mixed-Tile Pipelined cp.async Direct MXFP4 -> BF16 TC (W1 & W2: BN=128, WARPS_N=8!)
         //    Using BN=128 for W2 cuts inter_scratch [40960, 4096] (335 MB) L2/DRAM reads in half (6 vs 12 N-tiles)!
         static bool s_carveout_set = false;
-        if (!s_carveout_set) {
+        if (!det && !s_carveout_set) {
             cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel_cutlass<64, 128, 8, true>,
                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(moe_mxfp4_tc_pipelined_kernel_cutlass<64, 128, 8, false>,
@@ -8705,49 +9282,57 @@ void launch_moe_mxfp4_latent(
 
         // BM=64 main tiles (4x FP4 decode reuse!)
         moe_mxfp4_tc_pipelined_kernel_cutlass<64, 128, 8, true><<<dim3(w1_nb, max_t64), 256, 0, stream>>>(
-            x_grouped_scratch, g_pbuf.d_counts + 1, g_pbuf.d_t64,
+            x_grouped_scratch, pbuf.d_counts + 1, pbuf.d_t64,
             experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale);
         moe_mxfp4_tc_pipelined_kernel_cutlass<64, 128, 8, false><<<dim3(w2_nb, max_t64), 256, 0, stream>>>(
-            inter_scratch, g_pbuf.d_counts + 1, g_pbuf.d_t64,
+            inter_scratch, pbuf.d_counts + 1, pbuf.d_t64,
             experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
 
         // BM=32 medium tiles
         moe_mxfp4_tc_pipelined_kernel_cutlass<32, 128, 8, true><<<dim3(w1_nb, max_t32), 256, 0, stream>>>(
-            x_grouped_scratch, g_pbuf.d_counts + 2, g_pbuf.d_t32,
+            x_grouped_scratch, pbuf.d_counts + 2, pbuf.d_t32,
             experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale);
         moe_mxfp4_tc_pipelined_kernel_cutlass<32, 128, 8, false><<<dim3(w2_nb, max_t32), 256, 0, stream>>>(
-            inter_scratch, g_pbuf.d_counts + 2, g_pbuf.d_t32,
+            inter_scratch, pbuf.d_counts + 2, pbuf.d_t32,
             experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
 
         // BM=16 tail tiles (zero padding waste for remainder rows!)
         moe_mxfp4_tc_pipelined_kernel_cutlass<16, 128, 8, true><<<dim3(w1_nb, max_t16), 256, 0, stream>>>(
-            x_grouped_scratch, g_pbuf.d_counts + 3, g_pbuf.d_t16,
+            x_grouped_scratch, pbuf.d_counts + 3, pbuf.d_t16,
             experts.w1_data, experts.w1_scale, inter_scratch, H, L, clamp_scale, 1.0f / clamp_scale);
         moe_mxfp4_tc_pipelined_kernel_cutlass<16, 128, 8, false><<<dim3(w2_nb, max_t16), 256, 0, stream>>>(
-            inter_scratch, g_pbuf.d_counts + 3, g_pbuf.d_t16,
+            inter_scratch, pbuf.d_counts + 3, pbuf.d_t16,
             experts.w2_data, experts.w2_scale, o_grouped_scratch, L, H, 0.0f, 0.0f);
 
         // 5. Zero-atomic deterministic FP32 weighted top-10 combine directly into out_latent [T, 768]!
         moe_combine_grouped_kernel_cutlass<<<T, 192, 0, stream>>>(
-            o_grouped_scratch, g_pbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
+            o_grouped_scratch, pbuf.d_slot_to_pos, topk_weights, out_latent, T, TOP_K, L);
         return;
     }
-
-    // Zero output accumulator [T, 768] (only needed for T == 1 or null-scratch fallback!)
-    NC_CUDA_CHECK(cudaMemsetAsync(
-        out_accum_f32, 0, static_cast<size_t>(T) * experts.latent_dim * sizeof(float), stream));
 
     const bool use_kmajor_t1 = (experts.w2_kmajor != nullptr) &&
                                ((experts.latent_dim % 256) == 0) &&
                                ((experts.hidden_dim % 32) == 0) &&
                                (experts.hidden_dim <= 4096) &&
                                (total_slots <= 320);
+    if (!use_kmajor_t1 && (!experts.w2_data || !experts.w2_scale)) {
+        throw std::invalid_argument("launch_moe_mxfp4_latent: missing row-major W2 weights on T=1/fallback path");
+    }
+    const int det_split_k_t1 = use_kmajor_t1 ? 8 : 1;
+    if (det) {
+        check_det_cap(det_split_k_t1);
+    } else {
+        // Zero output accumulator [T, 768] (only needed for non-deterministic atomicAdd path!)
+        NC_CUDA_CHECK(cudaMemsetAsync(
+            out_accum_f32, 0, static_cast<size_t>(T) * experts.latent_dim * sizeof(float), stream));
+    }
     uint32_t* act_mask_t1    = nullptr;
     uint8_t*  act_mask_t1_u8 = nullptr;
     if (use_kmajor_t1) {
-        g_dedup.ensure();
-        act_mask_t1    = g_dedup.d_act_mask;
-        act_mask_t1_u8 = reinterpret_cast<uint8_t*>(g_dedup.d_act_mask);
+        GpuSmallDedupBuf& dedup = det ? *det_dedup : g_dedup;
+        if (!det) dedup.ensure();
+        act_mask_t1    = dedup.d_act_mask;
+        act_mask_t1_u8 = reinterpret_cast<uint8_t*>(dedup.d_act_mask);
     }
 
     // Low-batch Decode / MTP Verify Path (T == 1): native Blackwell cvt.rn.f16x2.e2m1x2 GEMV!
@@ -8767,6 +9352,31 @@ void launch_moe_mxfp4_latent(
             x_latent, topk_ids, experts.w1_data, experts.w1_scale, inter_scratch,
             T, TOP_K, experts.num_experts, experts.hidden_dim, experts.latent_dim, clamp_scale, 1.0f / clamp_scale,
             act_mask_t1_u8);
+    }
+
+    if (det) {
+        if (use_kmajor_t1) {
+            const int num_stripes = experts.latent_dim >> 8;
+            dim3 grid_w2(num_stripes * det_split_k_t1, total_slots);
+            moe_w2_kmajor_sparse_t1_kernel_cutlass<256, true, true><<<grid_w2, 256, 0, stream>>>(
+                inter_scratch, act_mask_t1, topk_ids, topk_weights,
+                experts.w2_kmajor, out_accum_f32,
+                TOP_K, experts.num_experts, experts.hidden_dim, experts.latent_dim, det_split_k_t1,
+                det_ws->d_det_split_f32);
+        } else {
+            constexpr int WARPS_W2 = 4;
+            dim3 grid_w2((experts.latent_dim + WARPS_W2 - 1) / WARPS_W2, total_slots);
+            moe_mxfp4_w2_accum_kernel_cutlass<true><<<grid_w2, WARPS_W2 * 32, 0, stream>>>(
+                inter_scratch, topk_ids, topk_weights, experts.w2_data, experts.w2_scale,
+                out_accum_f32, T, TOP_K, experts.hidden_dim, experts.latent_dim,
+                experts.num_experts, det_ws->d_det_split_f32);
+        }
+        dim3 grid_comb((experts.latent_dim + 255) / 256, T);
+        moe_combine_split_f32_kernel<<<grid_comb, 256, 0, stream>>>(
+            det_ws->d_det_split_f32, nullptr, topk_ids, topk_weights,
+            out_accum_f32, out_latent, T, TOP_K, experts.num_experts, det_split_k_t1,
+            experts.latent_dim, skip_f32_to_bf16);
+        return;
     }
 
     if (use_kmajor_t1) {
@@ -8815,9 +9425,9 @@ void launch_moe_mxfp4_latent(
     } else {
         constexpr int WARPS_W2 = 4; // 4 output rows per block -> 192 blocks along N=768
         dim3 grid_w2((experts.latent_dim + WARPS_W2 - 1) / WARPS_W2, total_slots);
-        moe_mxfp4_w2_accum_kernel_cutlass<<<grid_w2, WARPS_W2 * 32, 0, stream>>>(
+        moe_mxfp4_w2_accum_kernel_cutlass<false><<<grid_w2, WARPS_W2 * 32, 0, stream>>>(
             inter_scratch, topk_ids, topk_weights, experts.w2_data, experts.w2_scale,
-            out_accum_f32, T, TOP_K, experts.num_experts, experts.hidden_dim, experts.latent_dim);
+            out_accum_f32, T, TOP_K, experts.hidden_dim, experts.latent_dim, experts.num_experts);
     }
 
     int64_t out_numel = static_cast<int64_t>(T) * experts.latent_dim;
@@ -9004,7 +9614,8 @@ void launch_moe_mxfp4_prefill_v4_explicit(
     dispatch_moe_prefill_v4_impl(
         x_latent, topk_ids, topk_weights, experts, inter_scratch, out_latent,
         x_grouped_scratch, o_grouped_scratch, gather_idx_scratch, gather_wt_scratch,
-        T, clamp_scale, qmma_mode, pair_epi, cohort_rows, persist_l2, stream, w2_bn_override);
+        T, clamp_scale, qmma_mode, pair_epi, cohort_rows, persist_l2, stream, w2_bn_override,
+        g_cbuf, /*allow_resize=*/true);
 }
 
 void set_moe_w1_2x4_override(int mode) {
@@ -9376,7 +9987,7 @@ int launch_test_r9_w2_det_oracle(cudaStream_t stream) {
     NC_CUDA_CHECK(cudaMalloc(&d_prod, size_t(T) * L * 4)); NC_CUDA_CHECK(cudaMemsetAsync(d_prod, 0, size_t(T) * L * 4, stream));
 
     // Real dedup kernel populates unique + t4 descriptors AND preserves exact original route rank!
-    moe_dedup_small_batch_kernel_cutlass<<<1, 256, 0, stream>>>(
+    moe_dedup_small_batch_kernel_cutlass<false><<<1, 256, 0, stream>>>(
         d_tk, d_tw, d_nu, d_ids, d_offs, d_cnts, d_gtok, d_gwt, d_dum_acc, nullptr,
         T, TOP_K, E, L, d_nt4, d_t4i, d_t4o, d_t4c, nullptr, nullptr, nullptr, nullptr, nullptr, d_grank);
     NC_CUDA_CHECK(cudaStreamSynchronize(stream));

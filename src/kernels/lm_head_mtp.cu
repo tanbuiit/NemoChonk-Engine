@@ -140,21 +140,50 @@ __device__ __forceinline__ uint32_t float_to_ord(float f) {
     return u ^ mask;
 }
 
+// Bit-level finiteness tests (immune to --use_fast_math NaN/Inf optimizations).
+__device__ __forceinline__ bool nc_is_finite_f32(float f) {
+    return (__float_as_uint(f) & 0x7F800000u) != 0x7F800000u;
+}
+
+__device__ __forceinline__ bool nc_is_finite_f64(double x) {
+    return (static_cast<uint64_t>(__double_as_longlong(x)) & 0x7FF0000000000000ULL)
+           != 0x7FF0000000000000ULL;
+}
+
+// Deterministic order key:
+//  - Nonfinite inputs (NaN / +/-Inf) map to 0u, strictly below all finite floats (>= 0x00800000u).
+//  - Canonicalizes -0.0f (0x80000000u) -> +0.0f (0x00000000u) so zero ties break by ascending ID.
+__device__ __forceinline__ uint32_t float_to_ord_det(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7F800000u) == 0x7F800000u) return 0u;
+    if (u == 0x80000000u) u = 0u;
+    uint32_t mask = -int32_t(u >> 31) | 0x80000000u;
+    return u ^ mask;
+}
+
+template <bool DETERMINISTIC = false>
 __global__ void pca_select_shortlist_kernel_cutlass(
     const float* __restrict__ scores,
     int vocab_size,
     int32_t* __restrict__ shortlist_ids,
     int K_short)
 {
-
     __shared__ uint32_t hist[256];
     __shared__ uint32_t prefix_bits;
     __shared__ uint32_t remaining_k;
-    __shared__ uint32_t write_cnt;
+    [[maybe_unused]] __shared__ uint32_t write_cnt;
+    constexpr int DET_W = DETERMINISTIC ? 8 : 1;
+    [[maybe_unused]] __shared__ int32_t s_wcnt[DET_W];
+    [[maybe_unused]] __shared__ int32_t s_woff[DET_W];
+    [[maybe_unused]] __shared__ int32_t s_weq_cnt[DET_W];
+    [[maybe_unused]] __shared__ int32_t s_weq_off[DET_W];
+    [[maybe_unused]] __shared__ int32_t s_step_tot;
+    [[maybe_unused]] __shared__ int32_t s_eq_step_tot;
 
     if (threadIdx.x == 0) {
         prefix_bits = 0u;
-        remaining_k = static_cast<uint32_t>(K_short);
+        const int eff_k = (K_short < vocab_size) ? K_short : vocab_size;
+        remaining_k = (eff_k > 0) ? static_cast<uint32_t>(eff_k) : 0u;
     }
     __syncthreads();
 
@@ -164,7 +193,7 @@ __global__ void pca_select_shortlist_kernel_cutlass(
         uint32_t pfx = prefix_bits;
         uint32_t pfx_mask = (shift == 24) ? 0u : (~((1u << (shift + 8)) - 1u));
         for (int v = threadIdx.x; v < vocab_size; v += blockDim.x) {
-            uint32_t ord = float_to_ord(scores[v]);
+            uint32_t ord = DETERMINISTIC ? float_to_ord_det(scores[v]) : float_to_ord(scores[v]);
             if ((ord & pfx_mask) == pfx) {
                 atomicAdd(&hist[(ord >> shift) & 0xFFu], 1u);
             }
@@ -188,20 +217,67 @@ __global__ void pca_select_shortlist_kernel_cutlass(
     }
 
     uint32_t thresh = prefix_bits;
-    if (threadIdx.x == 0) write_cnt = 0u;
-    __syncthreads();
-
-    for (int v = threadIdx.x; v < vocab_size; v += blockDim.x) {
-        if (float_to_ord(scores[v]) > thresh) {
-            uint32_t pos = atomicAdd(&write_cnt, 1u);
-            if (pos < static_cast<uint32_t>(K_short)) shortlist_ids[pos] = v;
+    if constexpr (DETERMINISTIC) {
+        // Emit exact top-K_short (descending score, ascending ID tie-break) in strictly ascending ID order.
+        const int tid    = threadIdx.x;
+        const int warp   = tid >> 5;
+        const int lane   = tid & 31;
+        const int rem_eq = static_cast<int>(remaining_k);
+        int eq_seen = 0;
+        int cur_off = 0;
+        for (int v_base = 0; v_base < vocab_size && cur_off < K_short; v_base += 256) {
+            int v = v_base + tid;
+            bool is_gt = false;
+            bool is_eq = false;
+            if (v < vocab_size) {
+                uint32_t o = float_to_ord_det(scores[v]);
+                is_gt = (o > thresh);
+                is_eq = (o == thresh);
+            }
+            uint32_t eq_mask = __ballot_sync(0xffffffffu, is_eq);
+            if (lane == 0) s_weq_cnt[warp] = __popc(eq_mask);
+            __syncthreads();
+            if (tid == 0) {
+                int acc = 0;
+                for (int w = 0; w < 8; ++w) { s_weq_off[w] = acc; acc += s_weq_cnt[w]; }
+                s_eq_step_tot = acc;
+            }
+            __syncthreads();
+            int eq_rank = eq_seen + s_weq_off[warp] + __popc(eq_mask & ((1u << lane) - 1u));
+            bool keep = is_gt || (is_eq && eq_rank < rem_eq);
+            uint32_t keep_mask = __ballot_sync(0xffffffffu, keep);
+            if (lane == 0) s_wcnt[warp] = __popc(keep_mask);
+            __syncthreads();
+            if (tid == 0) {
+                int acc = 0;
+                for (int w = 0; w < 8; ++w) { s_woff[w] = acc; acc += s_wcnt[w]; }
+                s_step_tot = acc;
+            }
+            __syncthreads();
+            if (keep) {
+                int pos = cur_off + s_woff[warp] + __popc(keep_mask & ((1u << lane) - 1u));
+                if (pos < K_short) shortlist_ids[pos] = v;
+            }
+            eq_seen += s_eq_step_tot;
+            cur_off += s_step_tot;
+            __syncthreads();
         }
-    }
-    __syncthreads();
-    for (int v = threadIdx.x; v < vocab_size; v += blockDim.x) {
-        if (float_to_ord(scores[v]) == thresh) {
-            uint32_t pos = atomicAdd(&write_cnt, 1u);
-            if (pos < static_cast<uint32_t>(K_short)) shortlist_ids[pos] = v;
+    } else {
+        if (threadIdx.x == 0) write_cnt = 0u;
+        __syncthreads();
+
+        for (int v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+            if (float_to_ord(scores[v]) > thresh) {
+                uint32_t pos = atomicAdd(&write_cnt, 1u);
+                if (pos < static_cast<uint32_t>(K_short)) shortlist_ids[pos] = v;
+            }
+        }
+        __syncthreads();
+        for (int v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+            if (float_to_ord(scores[v]) == thresh) {
+                uint32_t pos = atomicAdd(&write_cnt, 1u);
+                if (pos < static_cast<uint32_t>(K_short)) shortlist_ids[pos] = v;
+            }
         }
     }
 }
@@ -746,7 +822,8 @@ void launch_pca_draft_lm_head(
     float min_p,
     bool greedy,
     uint64_t rng_seed,
-    float* out_draft_full_probs)
+    float* out_draft_full_probs,
+    bool deterministic)
 {
     // Stage 1a: h_proj = h @ V_r^T
     int warps_proj = 4;
@@ -762,8 +839,13 @@ void launch_pca_draft_lm_head(
         pca.vocab_size, pca.rank);
 
     // Stage 1c: Top-K_short radix selection
-    pca_select_shortlist_kernel_cutlass<<<1, 256, 0, stream>>>(
-        approx_scores_scratch, pca.vocab_size, shortlist_ids_scratch, K_short);
+    if (deterministic) {
+        pca_select_shortlist_kernel_cutlass<true><<<1, 256, 0, stream>>>(
+            approx_scores_scratch, pca.vocab_size, shortlist_ids_scratch, K_short);
+    } else {
+        pca_select_shortlist_kernel_cutlass<false><<<1, 256, 0, stream>>>(
+            approx_scores_scratch, pca.vocab_size, shortlist_ids_scratch, K_short);
+    }
 
     // Stage 2: Exact dot product ONLY on the K_short selected rows of lm_head!
     if (lm_head.mode == WeightQuantMode::FITQ2) {
@@ -1979,6 +2061,7 @@ __global__ void pca_rerank_batched_kernel_cutlass(
 // ----------------------------------------------------------------------------
 // P0.2 Stage 4: Finalize Sparse Draft Proposal (FP64 norm, compact, bitset, Philox sample)
 // ----------------------------------------------------------------------------
+template <bool DETERMINISTIC = false>
 __global__ void pca_finalize_sparse_draft_kernel_cutlass(
     const int32_t* __restrict__ shortlist_ids,    // [B_d, K_short]
     const float* __restrict__ shortlist_logits,   // [B_d, K_short]
@@ -2001,68 +2084,151 @@ __global__ void pca_finalize_sparse_draft_kernel_cutlass(
     int warp = tid >> 5;
     int lane = tid & 31;
 
-    __shared__ float   s_fval[8];
-    __shared__ int32_t s_fidx[8];
-    __shared__ double  s_dval[8];
-    __shared__ int32_t s_didx[8];
-    __shared__ int32_t s_cnt;
-    __shared__ double  s_inv_z;
+    __shared__ uint32_t s_ford[8];
+    __shared__ float    s_fval[8];
+    __shared__ int32_t  s_fidx[8];
+    __shared__ double   s_dval[8];
+    __shared__ int32_t  s_didx[8];
+    __shared__ int32_t  s_cnt;
+    __shared__ double   s_inv_z;
+    constexpr int DET_WORDS = DETERMINISTIC ? (SPARSE_DRAFT_MAX_K / 32) : 1;
+    [[maybe_unused]] __shared__ uint32_t s_keep_bits[DET_WORDS];
+    [[maybe_unused]] __shared__ int32_t  s_word_off[DET_WORDS];
 
-    // 1. Max logit & argmax
-    float mv = -FLT_MAX;
-    int32_t mi = 0;
+    // 1. Max logit & argmax (filter nonfinite ±Inf/±NaN at bit level so exp(Inf-Inf)=NaN is impossible)
+    uint32_t best_ord = 0u;
+    float    mv       = -FLT_MAX;
+    int32_t  mi       = INT32_MAX;
     for (int i = tid; i < K_short; i += blockDim.x) {
         float lv = lgt[i];
-        int32_t id = ids[i];
-        if (lv > mv || (lv == mv && id < mi)) { mv = lv; mi = id; }
+        if (!nc_is_finite_f32(lv)) continue;
+        uint32_t ord = float_to_ord_det(lv);
+        int32_t  id  = ids[i];
+        if (ord > best_ord || (ord == best_ord && id < mi)) {
+            best_ord = ord;
+            mv       = lv;
+            mi       = id;
+        }
     }
-    warp_reduce_max_f32(mv, mi);
-    if (lane == 0) { s_fval[warp] = mv; s_fidx[warp] = mi; }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        uint32_t oo = __shfl_xor_sync(0xffffffffu, best_ord, off);
+        float    ov = __shfl_xor_sync(0xffffffffu, mv, off);
+        int32_t  oi = __shfl_xor_sync(0xffffffffu, mi, off);
+        if (oo > best_ord || (oo == best_ord && oi < mi)) {
+            best_ord = oo;
+            mv       = ov;
+            mi       = oi;
+        }
+    }
+    if (lane == 0) { s_ford[warp] = best_ord; s_fval[warp] = mv; s_fidx[warp] = mi; }
     __syncthreads();
     if (tid == 0) {
-        float bv = s_fval[0]; int32_t bi = s_fidx[0];
+        uint32_t bo = s_ford[0]; float bv = s_fval[0]; int32_t bi = s_fidx[0];
         for (int w = 1; w < 8; ++w) {
-            if (s_fval[w] > bv || (s_fval[w] == bv && s_fidx[w] < bi)) { bv = s_fval[w]; bi = s_fidx[w]; }
+            if (s_ford[w] > bo || (s_ford[w] == bo && s_fidx[w] < bi)) {
+                bo = s_ford[w]; bv = s_fval[w]; bi = s_fidx[w];
+            }
         }
-        s_fval[0] = bv; s_fidx[0] = bi;
+        if (bo == 0u) {
+            bv = 0.0f;
+            bi = (K_short > 0) ? ids[0] : 0;
+        }
+        s_ford[0] = bo; s_fval[0] = bv; s_fidx[0] = bi;
         s_cnt = 0;
     }
     __syncthreads();
-    float gmax = s_fval[0];
-    int32_t argmax_id = s_fidx[0];
+    uint32_t gmax_ord  = s_ford[0];
+    float    gmax      = s_fval[0];
+    int32_t  argmax_id = s_fidx[0];
 
     if (d.greedy != 0 || d.temperature <= 1e-6f || d.prop_slot < 0) {
         if (tid == 0) {
             d_verify_window[d.out_win_idx] = argmax_id;
             if (out_stats != nullptr) {
-                out_stats[b] = DraftRowStats{1.0f, 1.0f, 0.0f, 0.0f, 1};
+                out_stats[b] = (gmax_ord != 0u)
+                    ? DraftRowStats{1.0f, 1.0f, 0.0f, 0.0f, 1}
+                    : DraftRowStats{0.0f, 0.0f, 0.0f, -30.0f, 0};
             }
         }
         return;
     }
 
-    // 2. Filter eligible tokens (min_p) in FP64, compact IDs + store scaled exp in probs, accumulate Z
+    int32_t* out_ids   = arena_ids + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
+    double*  out_probs = arena_probs + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
+    uint32_t* bs       = arena_bitsets + static_cast<int64_t>(d.prop_slot) * SPARSE_BITSET_U32;
+
+    if (gmax_ord == 0u) {
+        // Empty or all-nonfinite row: invalidate draft proposal cleanly so verifier replays full target.
+        for (int w = tid; w < SPARSE_BITSET_U32; w += blockDim.x) bs[w] = 0u;
+        if (tid == 0) {
+            arena_counts[d.prop_slot]      = 0;
+            arena_sampled_q[d.prop_slot]   = 0.0;
+            d_verify_window[d.out_win_idx] = argmax_id;
+            if (out_stats != nullptr) {
+                out_stats[b] = DraftRowStats{0.0f, 0.0f, 0.0f, -30.0f, 0};
+            }
+        }
+        return;
+    }
+
+    // 2. Filter finite eligible tokens (min_p) in FP64, compact IDs + store scaled exp in probs, accumulate Z
     double inv_T  = 1.0 / static_cast<double>(d.temperature);
     double cutoff = (d.min_p > 0.0f)
         ? (static_cast<double>(gmax) + static_cast<double>(d.temperature) * log(static_cast<double>(d.min_p)))
         : -1e300;
 
-    int32_t* out_ids   = arena_ids + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
-    double*  out_probs = arena_probs + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
-    uint32_t* bs       = arena_bitsets + static_cast<int64_t>(d.prop_slot) * SPARSE_BITSET_U32;
-
     double local_z = 0.0;
-    for (int i = tid; i < K_short; i += blockDim.x) {
-        double lv = static_cast<double>(lgt[i]);
-        if (lv >= cutoff) {
-            int32_t pos = atomicAdd(&s_cnt, 1);
-            if (pos < SPARSE_DRAFT_MAX_K) {
-                int32_t vid = ids[i];
-                double w = exp((lv - static_cast<double>(gmax)) * inv_T);
-                out_ids[pos]   = vid;
-                out_probs[pos] = w;
-                local_z += w;
-                atomicOr(&bs[vid >> 5], 1u << (vid & 31));
+    if constexpr (DETERMINISTIC) {
+        // K_short <= SPARSE_DRAFT_MAX_K (2048/4096) in launch_pca_draft_batched; preserve exact index order.
+        const int eff_k   = (K_short < SPARSE_DRAFT_MAX_K) ? K_short : SPARSE_DRAFT_MAX_K;
+        const int n_words = (eff_k + 31) >> 5;
+        for (int wi = warp; wi < n_words; wi += 8) {
+            int i = (wi << 5) + lane;
+            float lv_f = (i < eff_k) ? lgt[i] : 0.0f;
+            bool keep = (i < eff_k) && nc_is_finite_f32(lv_f) && (static_cast<double>(lv_f) >= cutoff);
+            uint32_t mask = __ballot_sync(0xffffffffu, keep);
+            if (lane == 0) s_keep_bits[wi] = mask;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int tot = 0;
+            for (int wi = 0; wi < n_words; ++wi) {
+                s_word_off[wi] = tot;
+                tot += __popc(s_keep_bits[wi]);
+            }
+            s_cnt = tot;
+        }
+        __syncthreads();
+        for (int wi = warp; wi < n_words; wi += 8) {
+            uint32_t mask = s_keep_bits[wi];
+            if ((mask >> lane) & 1u) {
+                int i   = (wi << 5) + lane;
+                int pos = s_word_off[wi] + __popc(mask & ((1u << lane) - 1u));
+                if (pos < SPARSE_DRAFT_MAX_K) {
+                    int32_t vid = ids[i];
+                    double w = exp((static_cast<double>(lgt[i]) - static_cast<double>(gmax)) * inv_T);
+                    out_ids[pos]   = vid;
+                    out_probs[pos] = w;
+                    local_z += w;
+                    atomicOr(&bs[vid >> 5], 1u << (vid & 31));
+                }
+            }
+        }
+    } else {
+        for (int i = tid; i < K_short; i += blockDim.x) {
+            float lv_f = lgt[i];
+            if (nc_is_finite_f32(lv_f) && static_cast<double>(lv_f) >= cutoff) {
+                double lv = static_cast<double>(lv_f);
+                int32_t pos = atomicAdd(&s_cnt, 1);
+                if (pos < SPARSE_DRAFT_MAX_K) {
+                    int32_t vid = ids[i];
+                    double w = exp((lv - static_cast<double>(gmax)) * inv_T);
+                    out_ids[pos]   = vid;
+                    out_probs[pos] = w;
+                    local_z += w;
+                    atomicOr(&bs[vid >> 5], 1u << (vid & 31));
+                }
             }
         }
     }
@@ -2271,6 +2437,315 @@ __global__ void dense_draft_compact_kernel_cutlass(
     }
 }
 
+__global__ void dense_draft_count_tiles_kernel(
+    const float* __restrict__ logits_f32, // [B_d, V]
+    int vocab_size,
+    const DraftLaneDesc* __restrict__ descs,
+    const float* __restrict__ tile_max,   // [B_d, 64]
+    int32_t* __restrict__ tile_counts)    // [B_d, 64] (reuses pv_scratch.tile_best_id)
+{
+    int tile = blockIdx.x;
+    int b    = blockIdx.y;
+    int tid  = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    DraftLaneDesc d = descs[b];
+    if (d.greedy != 0 || d.temperature <= 1e-6f || d.prop_slot < 0) {
+        if (tid == 0) tile_counts[b * PARALLEL_VERIFY_TILES + tile] = 0;
+        return;
+    }
+
+    __shared__ float s_gmax;
+    __shared__ float s_w[2];
+    if (tid < 64) {
+        float v = tile_max[b * PARALLEL_VERIFY_TILES + tid];
+        int32_t dummy = tid;
+        warp_reduce_max_f32(v, dummy);
+        if ((tid & 31) == 0) s_w[tid >> 5] = v;
+    }
+    __syncthreads();
+    if (tid == 0) s_gmax = fmaxf(s_w[0], s_w[1]);
+    __syncthreads();
+
+    double gmax   = static_cast<double>(s_gmax);
+    double cutoff = (d.min_p > 0.0f)
+        ? (gmax + static_cast<double>(d.temperature) * log(static_cast<double>(d.min_p)))
+        : -1e300;
+
+    int tile_elems = (vocab_size + PARALLEL_VERIFY_TILES - 1) / PARALLEL_VERIFY_TILES;
+    int v0 = tile * tile_elems;
+    int v1 = v0 + tile_elems;
+    if (v1 > vocab_size) v1 = vocab_size;
+
+    const float* row = logits_f32 + static_cast<int64_t>(b) * vocab_size;
+    int local_c = 0;
+    for (int v = v0 + tid; v < v1; v += blockDim.x) {
+        float lv = row[v];
+        if (nc_is_finite_f32(lv) && static_cast<double>(lv) >= cutoff) ++local_c;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_c += __shfl_xor_sync(0xffffffffu, local_c, off);
+    }
+    __shared__ int32_t s_wcnt[8];
+    if (lane == 0) s_wcnt[warp] = local_c;
+    __syncthreads();
+    if (tid == 0) {
+        int tot = 0;
+        for (int w = 0; w < 8; ++w) tot += s_wcnt[w];
+        tile_counts[b * PARALLEL_VERIFY_TILES + tile] = tot;
+    }
+}
+
+__global__ void dense_draft_prefix_tiles_kernel(
+    const DraftLaneDesc* __restrict__ descs,
+    int32_t* __restrict__ tile_counts_inout, // [B_d, 64] -> exclusive tile offsets in-place
+    int32_t* __restrict__ arena_counts)
+{
+    int b   = blockIdx.x;
+    int tid = threadIdx.x;
+    DraftLaneDesc d = descs[b];
+    if (d.greedy != 0 || d.temperature <= 1e-6f || d.prop_slot < 0) return;
+
+    __shared__ int32_t s_c[PARALLEL_VERIFY_TILES];
+    if (tid < PARALLEL_VERIFY_TILES) {
+        s_c[tid] = tile_counts_inout[b * PARALLEL_VERIFY_TILES + tid];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int acc = 0;
+        for (int i = 0; i < PARALLEL_VERIFY_TILES; ++i) {
+            int c = s_c[i];
+            tile_counts_inout[b * PARALLEL_VERIFY_TILES + i] = acc;
+            acc += c;
+        }
+        arena_counts[d.prop_slot] = acc; // True unclipped survivor count (triggers overflow top-K if > SPARSE_DRAFT_MAX_K)
+    }
+}
+
+__global__ void dense_draft_scatter_det_kernel(
+    const float* __restrict__ logits_f32, // [B_d, V]
+    int vocab_size,
+    const DraftLaneDesc* __restrict__ descs,
+    const float* __restrict__ tile_max,   // [B_d, 64]
+    const int32_t* __restrict__ tile_offsets,
+    const int32_t* __restrict__ arena_counts,
+    int32_t* __restrict__ arena_ids,
+    double*  __restrict__ arena_probs)
+{
+    int tile = blockIdx.x;
+    int b    = blockIdx.y;
+    DraftLaneDesc d = descs[b];
+    if (d.greedy != 0 || d.temperature <= 1e-6f || d.prop_slot < 0) return;
+
+    const int total_surv = arena_counts[d.prop_slot];
+    if (total_surv > SPARSE_DRAFT_MAX_K) return; // Overflow row handled by dense_draft_overflow_topk_kernel
+
+    int base = tile_offsets[b * PARALLEL_VERIFY_TILES + tile];
+    int next_off = (tile + 1 < PARALLEL_VERIFY_TILES)
+        ? tile_offsets[b * PARALLEL_VERIFY_TILES + tile + 1]
+        : total_surv;
+    if (next_off <= base) return;
+
+    int tid  = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ float s_gmax;
+    __shared__ float s_w[2];
+    if (tid < 64) {
+        float v = tile_max[b * PARALLEL_VERIFY_TILES + tid];
+        int32_t dummy = tid;
+        warp_reduce_max_f32(v, dummy);
+        if ((tid & 31) == 0) s_w[tid >> 5] = v;
+    }
+    __syncthreads();
+    if (tid == 0) s_gmax = fmaxf(s_w[0], s_w[1]);
+    __syncthreads();
+
+    double gmax   = static_cast<double>(s_gmax);
+    double cutoff = (d.min_p > 0.0f)
+        ? (gmax + static_cast<double>(d.temperature) * log(static_cast<double>(d.min_p)))
+        : -1e300;
+
+    int tile_elems = (vocab_size + PARALLEL_VERIFY_TILES - 1) / PARALLEL_VERIFY_TILES;
+    int v0 = tile * tile_elems;
+    int v1 = v0 + tile_elems;
+    if (v1 > vocab_size) v1 = vocab_size;
+
+    const float* row = logits_f32 + static_cast<int64_t>(b) * vocab_size;
+    int32_t* out_ids = arena_ids + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
+    double*  out_lgt = arena_probs + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
+
+    __shared__ int32_t s_wcnt[8];
+    __shared__ int32_t s_woff[8];
+    __shared__ int32_t s_step_tot;
+
+    int cur_off = base;
+    for (int v_base = v0; v_base < v1; v_base += 256) {
+        int v = v_base + tid;
+        float lv = (v < v1) ? row[v] : -FLT_MAX;
+        bool keep = (v < v1) && nc_is_finite_f32(lv) && (static_cast<double>(lv) >= cutoff);
+        uint32_t mask = __ballot_sync(0xffffffffu, keep);
+        if (lane == 0) s_wcnt[warp] = __popc(mask);
+        __syncthreads();
+        if (tid == 0) {
+            int acc = 0;
+            for (int w = 0; w < 8; ++w) {
+                s_woff[w] = acc;
+                acc += s_wcnt[w];
+            }
+            s_step_tot = acc;
+        }
+        __syncthreads();
+        if (keep) {
+            int pos = cur_off + s_woff[warp] + __popc(mask & ((1u << lane) - 1u));
+            if (pos < SPARSE_DRAFT_MAX_K) {
+                out_ids[pos] = v;
+                out_lgt[pos] = static_cast<double>(lv);
+            }
+        }
+        cur_off += s_step_tot;
+        __syncthreads();
+    }
+}
+
+// Deterministic overflow handler (P1-01): when a row has > SPARSE_DRAFT_MAX_K survivors
+// (e.g. min_p == 0 or flat logits), selects exact top-SPARSE_DRAFT_MAX_K by descending logit
+// and ascending ID tie-break, then emits selected IDs in strictly ascending ID order.
+// Zero-cost immediate exit on normal non-overflow rows; 100% CUDA-graph compatible.
+__global__ void dense_draft_overflow_topk_kernel(
+    const float* __restrict__ logits_f32, // [B_d, V]
+    int vocab_size,
+    const DraftLaneDesc* __restrict__ descs,
+    const float* __restrict__ tile_max,   // [B_d, 64]
+    int32_t* __restrict__ arena_counts,
+    int32_t* __restrict__ arena_ids,
+    double*  __restrict__ arena_probs)
+{
+    const int b    = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    DraftLaneDesc d = descs[b];
+    if (d.greedy != 0 || d.temperature <= 1e-6f || d.prop_slot < 0) return;
+
+    __shared__ int32_t s_raw_cnt;
+    if (tid == 0) s_raw_cnt = arena_counts[d.prop_slot];
+    __syncthreads();
+    if (s_raw_cnt <= SPARSE_DRAFT_MAX_K) return;
+
+    __shared__ float s_gmax;
+    __shared__ float s_w[2];
+    if (tid < 64) {
+        float v = tile_max[b * PARALLEL_VERIFY_TILES + tid];
+        int32_t dummy = tid;
+        warp_reduce_max_f32(v, dummy);
+        if ((tid & 31) == 0) s_w[tid >> 5] = v;
+    }
+    __syncthreads();
+    if (tid == 0) s_gmax = fmaxf(s_w[0], s_w[1]);
+    __syncthreads();
+
+    const double gmax   = static_cast<double>(s_gmax);
+    const double cutoff = (d.min_p > 0.0f)
+        ? (gmax + static_cast<double>(d.temperature) * log(static_cast<double>(d.min_p)))
+        : -1e300;
+
+    const float* row = logits_f32 + static_cast<int64_t>(b) * vocab_size;
+    int32_t* out_ids = arena_ids   + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
+    double*  out_lgt = arena_probs + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
+
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t prefix_bits;
+    __shared__ uint32_t remaining_k;
+    __shared__ int32_t  s_wcnt[8];
+    __shared__ int32_t  s_woff[8];
+    __shared__ int32_t  s_weq_cnt[8];
+    __shared__ int32_t  s_weq_off[8];
+    __shared__ int32_t  s_step_tot;
+    __shared__ int32_t  s_eq_step_tot;
+
+    if (tid == 0) {
+        prefix_bits = 0u;
+        remaining_k = static_cast<uint32_t>(SPARSE_DRAFT_MAX_K);
+    }
+    __syncthreads();
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0u;
+        __syncthreads();
+        const uint32_t pfx      = prefix_bits;
+        const uint32_t pfx_mask = (shift == 24) ? 0u : (~((1u << (shift + 8)) - 1u));
+        for (int v = tid; v < vocab_size; v += blockDim.x) {
+            float lv = row[v];
+            if (nc_is_finite_f32(lv) && static_cast<double>(lv) >= cutoff) {
+                uint32_t ord = float_to_ord_det(lv);
+                if ((ord & pfx_mask) == pfx) {
+                    atomicAdd(&hist[(ord >> shift) & 0xFFu], 1u);
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t rem    = remaining_k;
+            uint32_t chosen = 0u;
+            for (int bucket = 255; bucket >= 0; --bucket) {
+                uint32_t c = hist[bucket];
+                if (c >= rem) { chosen = static_cast<uint32_t>(bucket); break; }
+                rem -= c;
+            }
+            prefix_bits = pfx | (chosen << shift);
+            remaining_k = rem;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = prefix_bits;
+    const int      rem_eq = static_cast<int>(remaining_k);
+    int eq_seen = 0;
+    int cur_off = 0;
+    for (int v_base = 0; v_base < vocab_size && cur_off < SPARSE_DRAFT_MAX_K; v_base += 256) {
+        int v = v_base + tid;
+        float lv = (v < vocab_size) ? row[v] : -FLT_MAX;
+        bool qual  = (v < vocab_size) && nc_is_finite_f32(lv) && (static_cast<double>(lv) >= cutoff);
+        uint32_t o = qual ? float_to_ord_det(lv) : 0u;
+        bool is_gt = qual && (o > thresh);
+        bool is_eq = qual && (o == thresh);
+        uint32_t eq_mask = __ballot_sync(0xffffffffu, is_eq);
+        if (lane == 0) s_weq_cnt[warp] = __popc(eq_mask);
+        __syncthreads();
+        if (tid == 0) {
+            int acc = 0;
+            for (int w = 0; w < 8; ++w) { s_weq_off[w] = acc; acc += s_weq_cnt[w]; }
+            s_eq_step_tot = acc;
+        }
+        __syncthreads();
+        int eq_rank = eq_seen + s_weq_off[warp] + __popc(eq_mask & ((1u << lane) - 1u));
+        bool keep = is_gt || (is_eq && eq_rank < rem_eq);
+        uint32_t keep_mask = __ballot_sync(0xffffffffu, keep);
+        if (lane == 0) s_wcnt[warp] = __popc(keep_mask);
+        __syncthreads();
+        if (tid == 0) {
+            int acc = 0;
+            for (int w = 0; w < 8; ++w) { s_woff[w] = acc; acc += s_wcnt[w]; }
+            s_step_tot = acc;
+        }
+        __syncthreads();
+        if (keep) {
+            int pos = cur_off + s_woff[warp] + __popc(keep_mask & ((1u << lane) - 1u));
+            if (pos < SPARSE_DRAFT_MAX_K) {
+                out_ids[pos] = v;
+                out_lgt[pos] = static_cast<double>(lv);
+            }
+        }
+        eq_seen += s_eq_step_tot;
+        cur_off += s_step_tot;
+        __syncthreads();
+    }
+    if (tid == 0) arena_counts[d.prop_slot] = (cur_off < SPARSE_DRAFT_MAX_K) ? cur_off : SPARSE_DRAFT_MAX_K;
+}
+
 __global__ void dense_draft_finalize_kernel_cutlass(
     const DraftLaneDesc* __restrict__ descs,
     const float* __restrict__ tile_max,
@@ -2313,14 +2788,28 @@ __global__ void dense_draft_finalize_kernel_cutlass(
         return;
     }
 
-    int32_t raw_cnt = arena_counts[d.prop_slot];
-    int32_t cnt = (raw_cnt < SPARSE_DRAFT_MAX_K) ? raw_cnt : SPARSE_DRAFT_MAX_K;
-    __syncthreads(); // Prevent WAR race on arena_counts[d.prop_slot] before tid == 0 clamps it.
-    if (tid == 0) arena_counts[d.prop_slot] = cnt;
+    __shared__ int32_t count_for_block;
+    if (tid == 0) {
+        const int32_t raw = arena_counts[d.prop_slot];
+        count_for_block = (raw < SPARSE_DRAFT_MAX_K) ? raw : SPARSE_DRAFT_MAX_K;
+        if (count_for_block < 0) count_for_block = 0;
+        arena_counts[d.prop_slot] = count_for_block;
+    }
+    __syncthreads();
+    const int32_t cnt = count_for_block;
 
     int32_t* out_ids   = arena_ids + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
     double*  out_probs = arena_probs + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
     uint32_t* bs       = arena_bitsets + static_cast<int64_t>(d.prop_slot) * SPARSE_BITSET_U32;
+
+    if (cnt <= 0) {
+        for (int w = tid; w < SPARSE_BITSET_U32; w += blockDim.x) bs[w] = 0u;
+        if (tid == 0) {
+            d_verify_window[d.out_win_idx] = s_argmax;
+            arena_sampled_q[d.prop_slot]   = 0.0;
+        }
+        return;
+    }
 
     double gmax = static_cast<double>(s_gmax);
     double inv_T = 1.0 / static_cast<double>(d.temperature);
@@ -3147,7 +3636,8 @@ void launch_pca_draft_batched(
     SparseDraftArena& arena,
     int32_t* d_verify_window,
     cudaStream_t stream,
-    DraftRowStats* out_stats)
+    DraftRowStats* out_stats,
+    bool deterministic)
 {
     if (B_d <= 0 || B_d > 16) return;
     const int num_tiles = pca.vocab_size / 1024;
@@ -3320,9 +3810,15 @@ void launch_pca_draft_batched(
         }
 
         // Stage 4: Finalize sparse (id, q) + 32 KiB bitset + Philox draft sample (+ optional DraftRowStats)!
-        pca_finalize_sparse_draft_kernel_cutlass<<<bc, 256, 0, stream>>>(
-            ids_sub, logits_sub, eff_K, dd_sub,
-            arena.ids, arena.probs, arena.counts, arena.sampled_q, arena.bitsets, d_verify_window, stats_sub);
+        if (deterministic) {
+            pca_finalize_sparse_draft_kernel_cutlass<true><<<bc, 256, 0, stream>>>(
+                ids_sub, logits_sub, eff_K, dd_sub,
+                arena.ids, arena.probs, arena.counts, arena.sampled_q, arena.bitsets, d_verify_window, stats_sub);
+        } else {
+            pca_finalize_sparse_draft_kernel_cutlass<false><<<bc, 256, 0, stream>>>(
+                ids_sub, logits_sub, eff_K, dd_sub,
+                arena.ids, arena.probs, arena.counts, arena.sampled_q, arena.bitsets, d_verify_window, stats_sub);
+        }
     }
 }
 
@@ -3333,15 +3829,29 @@ void launch_dense_logits_to_sparse_draft(
     ParallelVerifyScratch& pv_scratch,
     SparseDraftArena& arena,
     int32_t* d_verify_window,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool deterministic)
 {
     if (B_d <= 0) return;
     dim3 g(PARALLEL_VERIFY_TILES, B_d);
     pv_k1_tile_max_kernel_cutlass<<<g, 256, 0, stream>>>(
         logits_f32, vocab_size, pv_scratch.tile_max, pv_scratch.tile_argmax);
-    dense_draft_compact_kernel_cutlass<<<g, 256, 0, stream>>>(
-        logits_f32, vocab_size, d_draft_descs, pv_scratch.tile_max,
-        arena.ids, arena.probs, arena.counts);
+    if (deterministic) {
+        dense_draft_count_tiles_kernel<<<g, 256, 0, stream>>>(
+            logits_f32, vocab_size, d_draft_descs, pv_scratch.tile_max, pv_scratch.tile_best_id);
+        dense_draft_prefix_tiles_kernel<<<B_d, PARALLEL_VERIFY_TILES, 0, stream>>>(
+            d_draft_descs, pv_scratch.tile_best_id, arena.counts);
+        dense_draft_scatter_det_kernel<<<g, 256, 0, stream>>>(
+            logits_f32, vocab_size, d_draft_descs, pv_scratch.tile_max,
+            pv_scratch.tile_best_id, arena.counts, arena.ids, arena.probs);
+        dense_draft_overflow_topk_kernel<<<B_d, 256, 0, stream>>>(
+            logits_f32, vocab_size, d_draft_descs, pv_scratch.tile_max,
+            arena.counts, arena.ids, arena.probs);
+    } else {
+        dense_draft_compact_kernel_cutlass<<<g, 256, 0, stream>>>(
+            logits_f32, vocab_size, d_draft_descs, pv_scratch.tile_max,
+            arena.ids, arena.probs, arena.counts);
+    }
     dense_draft_finalize_kernel_cutlass<<<B_d, 256, 0, stream>>>(
         d_draft_descs, pv_scratch.tile_max, pv_scratch.tile_argmax,
         arena.ids, arena.probs, arena.counts, arena.sampled_q, arena.bitsets, d_verify_window);
@@ -3538,6 +4048,79 @@ __global__ void dist_draft_local_compact_kernel_cutlass(
     }
 }
 
+// Deterministic rank-local compaction (P1-01): preserves true local survivor count.
+// If local survivors <= max_local_k, emits all in ascending global ID order.
+// If local survivors > max_local_k, selects exact local top-max_local_k by descending logit
+// and ascending ID tie-break, then emits in strictly ascending global ID order.
+__global__ void dist_draft_local_compact_det_kernel(
+    const float* __restrict__ logits_local_f32,
+    int cols_local, int global_col_offset, int max_local_k,
+    const DraftLaneDesc* __restrict__ descs,
+    const float* __restrict__ tile_max,
+    RdmaSparsePair* __restrict__ out_local_pairs,
+    int32_t* __restrict__ out_local_cnts,
+    int32_t* __restrict__ out_row_prop_slots)
+{
+    const int b    = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    DraftLaneDesc d = descs[b];
+    if (tid == 0) {
+        out_row_prop_slots[b] = (d.greedy == 0 && d.temperature > 1e-6f) ? d.prop_slot : -1;
+    }
+    if (d.greedy != 0 || d.temperature <= 1e-6f || d.prop_slot < 0 || max_local_k <= 0) {
+        if (tid == 0) out_local_cnts[b] = 0;
+        return;
+    }
+
+    const double gmax   = static_cast<double>(tile_max[b * PARALLEL_VERIFY_TILES + 0]);
+    const double cutoff = (d.min_p > 0.0f)
+        ? (gmax + static_cast<double>(d.temperature) * log(static_cast<double>(d.min_p)))
+        : -1e300;
+
+    const float* row    = logits_local_f32 + static_cast<int64_t>(b) * cols_local;
+    RdmaSparsePair* dst = out_local_pairs  + static_cast<int64_t>(b) * max_local_k;
+
+    __shared__ int32_t  s_wcnt[8];
+    __shared__ int32_t  s_woff[8];
+    __shared__ int32_t  s_step_tot;
+
+    // Count ALL finite local survivors and populate dst in ascending ID order when <= max_local_k.
+    // On rank-local overflow (total_surv > max_local_k), preserve overflow across RDMA AllGather via
+    // bit 31 (0x80000000u) instead of silently dropping eligible proposals on skewed ranks.
+    int total_surv = 0;
+    for (int c_base = 0; c_base < cols_local; c_base += 256) {
+        int c = c_base + tid;
+        float lv = (c < cols_local) ? row[c] : -FLT_MAX;
+        bool keep = (c < cols_local) && nc_is_finite_f32(lv) && (static_cast<double>(lv) >= cutoff);
+        uint32_t mask = __ballot_sync(0xffffffffu, keep);
+        if (lane == 0) s_wcnt[warp] = __popc(mask);
+        __syncthreads();
+        if (tid == 0) {
+            int acc = 0;
+            for (int w = 0; w < 8; ++w) { s_woff[w] = acc; acc += s_wcnt[w]; }
+            s_step_tot = acc;
+        }
+        __syncthreads();
+        if (keep && total_surv < max_local_k) {
+            int pos = total_surv + s_woff[warp] + __popc(mask & ((1u << lane) - 1u));
+            if (pos < max_local_k) {
+                dst[pos] = RdmaSparsePair{global_col_offset + c, lv};
+            }
+        }
+        total_surv += s_step_tot;
+        __syncthreads();
+    }
+    if (tid == 0) {
+        if (total_surv > max_local_k) {
+            out_local_cnts[b] = static_cast<int32_t>(0x80000000u); // Overflow flag for RDMA AllGather
+        } else {
+            out_local_cnts[b] = total_surv;
+        }
+    }
+}
+
 __global__ void dist_draft_finalize_kernel_cutlass(
     const DraftLaneDesc* __restrict__ descs,
     const float* __restrict__ tile_max,
@@ -3563,14 +4146,34 @@ __global__ void dist_draft_finalize_kernel_cutlass(
         return;
     }
 
-    int32_t raw_cnt = arena_counts[d.prop_slot];
-    int32_t cnt = (raw_cnt < SPARSE_DRAFT_MAX_K) ? raw_cnt : SPARSE_DRAFT_MAX_K;
-    __syncthreads(); // Prevent WAR race on arena_counts[d.prop_slot] before tid == 0 clamps it.
-    if (tid == 0) arena_counts[d.prop_slot] = cnt;
-
     int32_t*  out_ids   = arena_ids     + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
     double*   out_probs = arena_probs   + static_cast<int64_t>(d.prop_slot) * SPARSE_DRAFT_MAX_K;
     uint32_t* bs        = arena_bitsets + static_cast<int64_t>(d.prop_slot) * SPARSE_BITSET_U32;
+
+    __shared__ int32_t count_for_block;
+    __shared__ int32_t row_overflow;
+    if (tid == 0) {
+        const int32_t raw = arena_counts[d.prop_slot];
+        row_overflow = (raw < 0) ? 1 : 0;
+        if (row_overflow) {
+            count_for_block = 0;
+        } else {
+            count_for_block = (raw < SPARSE_DRAFT_MAX_K) ? raw : SPARSE_DRAFT_MAX_K;
+        }
+        arena_counts[d.prop_slot] = count_for_block;
+    }
+    __syncthreads();
+    if (row_overflow || count_for_block <= 0) {
+        // Empty, zero, or rank-local/global overflow: invalidate proposal slot (empty arena + q=0.0) so the
+        // target verifier deterministically rejects this draft slot and samples cleanly from full target.
+        for (int w = tid; w < SPARSE_BITSET_U32; w += blockDim.x) bs[w] = 0u;
+        if (tid == 0) {
+            d_verify_window[d.out_win_idx] = gargmax;
+            arena_sampled_q[d.prop_slot]   = 0.0;
+        }
+        return;
+    }
+    const int32_t cnt = count_for_block;
 
     double gmax  = static_cast<double>(gmax_f);
     double inv_T = 1.0 / static_cast<double>(d.temperature);
@@ -3779,14 +4382,31 @@ __global__ void dist_pca_draft_finalize_kernel_cutlass(
     const bool is_stoch = (d.greedy == 0 && d.temperature > 1e-6f && d.prop_slot >= 0);
     const int32_t eff_slot = is_stoch ? d.prop_slot : (d.logical_lane * DRAFT_PROP_STRIDE + d.draft_depth);
 
-    int32_t raw_cnt = arena_counts[eff_slot];
-    if (raw_cnt > SPARSE_DRAFT_MAX_K) raw_cnt = SPARSE_DRAFT_MAX_K;
+    __shared__ int32_t s_raw_cnt;
+    if (tid == 0) {
+        int32_t rc = arena_counts[eff_slot];
+        if (rc > SPARSE_DRAFT_MAX_K) rc = SPARSE_DRAFT_MAX_K;
+        if (rc <= 0) {
+            arena_counts[eff_slot] = 0;
+        }
+        s_raw_cnt = rc;
+    }
+    __syncthreads();
+    const int32_t raw_cnt = s_raw_cnt;
     if (raw_cnt <= 0) {
-        if (tid == 0) {
-            d_verify_window[d.out_win_idx] = 0;
-            if (out_stats != nullptr && is_stoch) {
-                DraftRowStats z{};
-                out_stats[d.prop_slot] = z;
+        if (is_stoch) {
+            uint32_t* bs_clr = arena_bitsets + static_cast<int64_t>(d.prop_slot) * SPARSE_BITSET_U32;
+            for (int w = tid; w < SPARSE_BITSET_U32; w += blockDim.x) bs_clr[w] = 0u;
+            if (tid == 0) {
+                arena_sampled_q[d.prop_slot]   = 0.0;
+                d_verify_window[d.out_win_idx] = 0;
+                if (out_stats != nullptr) {
+                    out_stats[d.prop_slot] = DraftRowStats{0.0f, 0.0f, 0.0f, -30.0f, 0};
+                }
+            }
+        } else {
+            if (tid == 0) {
+                d_verify_window[d.out_win_idx] = 0;
             }
         }
         return;
@@ -3800,41 +4420,66 @@ __global__ void dist_pca_draft_finalize_kernel_cutlass(
     __shared__ double   s_inv_z;
     __shared__ int32_t  s_tot_keep;
     __shared__ int32_t  s_didx[8];
+    __shared__ int32_t  s_has_fin[8];
     __shared__ double   s_bp[8];
     __shared__ uint32_t s_surv_bits[128]; // 4096 bits = 512 B SMEM
 
-    double  lmax = -1e300;
-    int32_t larg = INT32_MAX;
+    int     has_fin = 0;
+    double  lmax    = -DBL_MAX;
+    int32_t larg    = INT32_MAX;
     for (int m = tid; m < raw_cnt; m += blockDim.x) {
-        double  lv  = out_probs[m];
+        double lv = out_probs[m];
+        if (!nc_is_finite_f64(lv)) continue;
         int32_t vid = out_ids[m];
-        if (lv > lmax || (lv == lmax && vid < larg)) {
-            lmax = lv; larg = vid;
+        if (!has_fin || lv > lmax || (lv == lmax && vid < larg)) {
+            has_fin = 1; lmax = lv; larg = vid;
         }
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
+        int     oh = __shfl_xor_sync(0xffffffffu, has_fin, off);
         double  ov = __shfl_xor_sync(0xffffffffu, lmax, off);
         int32_t oi = __shfl_xor_sync(0xffffffffu, larg, off);
-        if (ov > lmax || (ov == lmax && oi < larg)) { lmax = ov; larg = oi; }
+        if (oh && (!has_fin || ov > lmax || (ov == lmax && oi < larg))) {
+            has_fin = 1; lmax = ov; larg = oi;
+        }
     }
-    if (lane == 0) { s_dval[warp] = lmax; s_didx[warp] = larg; }
+    if (lane == 0) { s_has_fin[warp] = has_fin; s_dval[warp] = lmax; s_didx[warp] = larg; }
     __syncthreads();
     if (tid == 0) {
-        double fv = s_dval[0]; int32_t fi = s_didx[0];
+        int fh = s_has_fin[0]; double fv = s_dval[0]; int32_t fi = s_didx[0];
         for (int w = 1; w < 8; ++w) {
-            if (s_dval[w] > fv || (s_dval[w] == fv && s_didx[w] < fi)) { fv = s_dval[w]; fi = s_didx[w]; }
+            if (s_has_fin[w] && (!fh || s_dval[w] > fv || (s_dval[w] == fv && s_didx[w] < fi))) {
+                fh = 1; fv = s_dval[w]; fi = s_didx[w];
+            }
         }
-        s_gmax_d = fv;
-        s_didx[0] = fi;
+        if (!fh) { fv = 0.0; fi = (raw_cnt > 0) ? out_ids[0] : 0; }
+        s_has_fin[0] = fh;
+        s_dval[0]    = fv;
+        s_didx[0]    = fi;
     }
     __syncthreads();
 
-    const double  gmax    = s_gmax_d;
-    const int32_t gargmax = s_didx[0];
+    const int     g_has_fin = s_has_fin[0];
+    const double  gmax      = s_dval[0];
+    const int32_t gargmax   = s_didx[0];
 
     if (!is_stoch) {
         if (tid == 0) d_verify_window[d.out_win_idx] = gargmax;
+        return;
+    }
+
+    if (!g_has_fin) {
+        uint32_t* bs_clr = arena_bitsets + static_cast<int64_t>(d.prop_slot) * SPARSE_BITSET_U32;
+        for (int w = tid; w < SPARSE_BITSET_U32; w += blockDim.x) bs_clr[w] = 0u;
+        if (tid == 0) {
+            arena_counts[d.prop_slot]      = 0;
+            arena_sampled_q[d.prop_slot]   = 0.0;
+            d_verify_window[d.out_win_idx] = gargmax;
+            if (out_stats != nullptr) {
+                out_stats[d.prop_slot] = DraftRowStats{0.0f, 0.0f, 0.0f, -30.0f, 0};
+            }
+        }
         return;
     }
 
@@ -3853,7 +4498,7 @@ __global__ void dist_pca_draft_finalize_kernel_cutlass(
         bool keep = false;
         if (m < raw_cnt) {
             double lv = out_probs[m];
-            if (lv >= cutoff) {
+            if (nc_is_finite_f64(lv) && lv >= cutoff) {
                 keep = true;
                 double w = exp((lv - gmax) * inv_T);
                 out_probs[m] = w;
@@ -4532,9 +5177,16 @@ void launch_dist_draft_local_compact(
     RdmaSparsePair* out_local_pairs,
     int32_t* out_local_cnts,
     int32_t* out_row_prop_slots,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool deterministic)
 {
     if (B_d <= 0) return;
+    if (deterministic) {
+        dist_draft_local_compact_det_kernel<<<B_d, 256, 0, stream>>>(
+            logits_local_f32, cols_local, global_col_offset, max_local_k,
+            d_draft_descs, tile_max, out_local_pairs, out_local_cnts, out_row_prop_slots);
+        return;
+    }
     cudaMemsetAsync(out_local_cnts, 0, static_cast<size_t>(B_d) * sizeof(int32_t), stream);
     dim3 g(32, B_d);
     dist_draft_local_compact_kernel_cutlass<<<g, 256, 0, stream>>>(

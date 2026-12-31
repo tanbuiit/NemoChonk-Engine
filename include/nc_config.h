@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -220,6 +222,7 @@ struct RuntimeConfig {
     bool enable_fused_ar_wide      = true;  // Fused RDMA AllReduce + wide_write_dual_read_rmsnorm (NC_FUSED_AR_WIDE)
     bool enable_flash_tc_prefill   = true;  // Flash-geometry SM121 TC prefill kernels (NC_FLASH_TC_PREFILL)
     bool enable_sharded_lm_head    = true;  // TP-sharded LM head (65536 rows/rank on TP=4, NC_SHARD_LM_HEAD)
+    bool deterministic             = false; // Opt-in fixed-order reductions (--deterministic / NC_DETERMINISTIC=1)
 };
 
 // Hardware profile detected at runtime
@@ -233,6 +236,29 @@ struct DeviceProfile {
     bool is_spark   = false; // SM 12.1 (GB10 unified memory, 273 GB/s -> maximize bandwidth efficiency)
     bool is_pro6000 = false; // SM 12.0 (RTX PRO 6000, 1792 GB/s -> minimize kernel launch latency)
 };
+
+// Strict "0"/"1" environment parser for determinism & prefix-cache controls.
+// Returns false with a diagnostic message on any value other than exact "0" or "1".
+inline bool parse_strict_bool_env(const char* name, bool* out_present, bool* out_value, std::string* err = nullptr) {
+    if (out_present) *out_present = false;
+    if (out_value)   *out_value   = false;
+    const char* raw = std::getenv(name);
+    if (raw == nullptr) return true;
+    if (std::strcmp(raw, "0") == 0) {
+        if (out_present) *out_present = true;
+        if (out_value)   *out_value   = false;
+        return true;
+    }
+    if (std::strcmp(raw, "1") == 0) {
+        if (out_present) *out_present = true;
+        if (out_value)   *out_value   = true;
+        return true;
+    }
+    if (err) {
+        *err = std::string("Invalid value for ") + name + "=" + raw + " (expected exact 0 or 1)";
+    }
+    return false;
+}
 
 inline std::vector<BlockSpec> parse_layer_pattern(const std::string& pattern) {
     std::vector<BlockSpec> blocks;

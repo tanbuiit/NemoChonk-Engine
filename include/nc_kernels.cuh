@@ -1097,6 +1097,38 @@ void launch_sigmoid_bias_topk(
 // Dispatches:
 //   - T <= 8 : native Blackwell cvt.rn.f16x2.e2m1x2 warp-specialized GEMV
 //   - T > 8  : token-sorted grouped MXFP4 -> cuBLAS Tensor Core GEMM (reads each active expert ONCE!)
+// Engine/stream-owned workspace for opt-in deterministic MoE W2 reduction.
+// Allocate once BEFORE CUDA graph capture and free only AFTER all capturing graphs
+// are destroyed and using streams are synchronized. Never resized during dispatch.
+struct MoeDeterministicWorkspace {
+    float*   d_det_split_f32   = nullptr;
+    int32_t* d_slot_to_pos     = nullptr; // [512] allocated only when deterministic mode is enabled
+    void*    dedup_buf         = nullptr; // Engine/stream-owned GpuSmallDedupBuf (T=1, T=2..32)
+    void*    prefill_cbuf      = nullptr; // Engine/stream-owned GpuPrefillCohortBuf (T>32 v4)
+    void*    prefill_pbuf      = nullptr; // Engine/stream-owned GpuPrefillBucketBuf (T>32 bucket)
+    size_t   cap_floats        = 0;
+    size_t   allocated_bytes   = 0;
+    int      max_tokens        = 0;       // Max T supported across all paths without resize
+    int      cap_prefill_slots = 0;       // Max T*10 preallocated for grouped prefill
+    int      cap_prefill_tiles = 0;       // Max tiles preallocated for grouped prefill
+    int      cap_cohorts       = 0;       // Max cohorts preallocated for v4 prefill
+    int      device_id         = -1;
+    bool     enabled           = false;
+};
+
+// Pure checked capacity calculation (host-testable, overflow-safe).
+bool moe_deterministic_required_floats(
+    int max_T_small, int max_T_rowmajor, int top_k, int latent_dim, int max_split_k,
+    size_t* out_floats);
+
+// Allocate engine/stream-owned deterministic workspace (split + dedup + prefill) before CUDA graph capture.
+bool alloc_moe_deterministic_workspace(
+    MoeDeterministicWorkspace& ws,
+    int max_T_small, int max_T_rowmajor, int max_T_prefill,
+    int top_k, int latent_dim, int max_split_k);
+
+void free_moe_deterministic_workspace(MoeDeterministicWorkspace& ws);
+
 void launch_moe_mxfp4_latent(
     const __nv_bfloat16* x_latent,   // [T, 768]
     const int32_t* topk_ids,         // [T, 10]
@@ -1115,7 +1147,8 @@ void launch_moe_mxfp4_latent(
     int32_t* gather_idx_scratch      = nullptr, // [T * 10]
     float* gather_wt_scratch         = nullptr, // [T * 10]
     bool skip_f32_to_bf16            = false,
-    bool* out_deferred_og10          = nullptr
+    bool* out_deferred_og10          = nullptr,
+    const MoeDeterministicWorkspace* det_ws = nullptr
 );
 
 // Round 2 Bet 1A: Exhaustive 256x256 GPU parity check for FP4x2->BF16x2 LUT + HMUL2.BF16_V2
@@ -1305,7 +1338,8 @@ void launch_pca_draft_lm_head(
     float min_p = 0.0f,
     bool greedy = true,
     uint64_t rng_seed = 0,
-    float* out_draft_full_probs = nullptr // nullable [vocab_size] for exact speculative rejection sampling
+    float* out_draft_full_probs = nullptr, // nullable [vocab_size] for exact speculative rejection sampling
+    bool deterministic = false
 );
 
 // Exact lossless speculative rejection step on GPU:
@@ -1456,7 +1490,8 @@ void launch_pca_draft_batched(
     SparseDraftArena& arena,
     int32_t* d_verify_window,
     cudaStream_t stream,
-    DraftRowStats* out_stats = nullptr);
+    DraftRowStats* out_stats = nullptr,
+    bool deterministic = false);
 
 // Fast parallel multi-block full-vocab logits -> SparseDraftArena + sampled draft token (when using lm_head_draft)
 void launch_dense_logits_to_sparse_draft(
@@ -1466,7 +1501,8 @@ void launch_dense_logits_to_sparse_draft(
     ParallelVerifyScratch& pv_scratch,    // reuses tile_max / tile_argmax
     SparseDraftArena& arena,
     int32_t* d_verify_window,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool deterministic = false);
 
 struct PvOracleStats {
     float w1;          // exact s_w[1] (-1 if unattempted)
@@ -1543,7 +1579,8 @@ void launch_dist_draft_local_compact(
     RdmaSparsePair* out_local_pairs,
     int32_t* out_local_cnts,
     int32_t* out_row_prop_slots,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool deterministic = false);
 
 void launch_dist_draft_finalize(
     const DraftLaneDesc* d_draft_descs,

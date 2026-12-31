@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import itertools
 import json
 import os
 import socket
@@ -16,7 +17,7 @@ from http_server import make_handler
 from tekken_tokenizer import TekkenTokenizer
 
 MODEL_DIR = Path(os.environ.get("MODEL_DIR") or Path.home() / "models/hf/NemoChonk-Nano-95B-A7B-Preview")
-SPECIALS = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>")
+SPECIALS = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]", "</s>")
 
 
 class FakeEngine:
@@ -222,6 +223,48 @@ class AnthropicMessagesTest(unittest.TestCase):
                         end = json.loads(raw)
                         text = "".join(b["text"] for b in end["content"])
                     self.assertEqual((text, end["stop_reason"], end["stop_sequence"]), want)
+
+    def test_json_without_a_name_is_text(self):
+        for text, stream in itertools.product(('{"foo": "bar"}', '[{"name": ""}, {"name": 5}]'), (False, True)):
+            with self.subTest(text=text, stream=stream):
+                _, _, raw = self.post(self.ids(f"[TOOL_CALLS]{text}</s>"), messages=[{"role": "user", "content": "hi"}],
+                                      stream=stream)
+                if stream:
+                    evs = parse_sse(raw)
+                    got = "".join(d["delta"]["text"] for n, d in evs if n == "content_block_delta" and "text" in d["delta"])
+                    end = [d["delta"] for n, d in evs if n == "message_delta"][-1]
+                else:
+                    end = json.loads(raw)
+                    got = "".join(b["text"] for b in end["content"] if b["type"] == "text")
+                self.assertEqual((got, end["stop_reason"]), (text, "end_turn"))
+
+    def test_a_legacy_call_before_another_call_is_the_first_call(self):
+        athens, rome = ('{"name":"w","arguments":{"city":"%s"}}' % city for city in ("Athens", "Rome"))
+        for reply, one_call, stream in itertools.product((
+            f'[TOOL_CALLS][{athens}][TOOL_CALLS]w[ARGS]{{"city":"Rome"}}</s>',
+            f"[TOOL_CALLS][{athens},{rome}]</s>",
+            f"[TOOL_CALLS][TOOL_CALLS][{athens},{rome}]</s>",
+            f'[TOOL_CALLS]{{"foo":"bar"}}[TOOL_CALLS][{athens},{rome}]</s>',
+            f'[TOOL_CALLS][{athens}][THINK]hm[/THINK][TOOL_CALLS]w[ARGS]{{"city":"Rome"}}</s>',
+            f'[TOOL_CALLS][{athens}][CALL_ID]c1[TOOL_CALLS]w[ARGS]{{"city":"Rome"}}</s>',
+        ), (True, False), (False, True)):
+            want = ["Athens"] if one_call else ["Athens", "Rome"]
+            with self.subTest(reply=reply, one_call=one_call, stream=stream):
+                _, _, raw = self.post(self.ids(reply), messages=[{"role": "user", "content": "hi"}], stream=stream,
+                                      tools=[{"name": "w", "input_schema": {"type": "object"}}],
+                                      tool_choice={"type": "auto", "disable_parallel_tool_use": one_call})
+                if stream:
+                    evs = parse_sse(raw)
+                    parts: dict[int, str] = {}
+                    for n, d in evs:
+                        if n == "content_block_delta":
+                            parts[d["index"]] = parts.get(d["index"], "") + d["delta"]["partial_json"]
+                    inputs = [json.loads(p) for p in parts.values()]
+                    end = [d["delta"] for n, d in evs if n == "message_delta"][-1]
+                else:
+                    end = json.loads(raw)
+                    inputs = [b["input"] for b in end["content"]]
+                self.assertEqual(([i["city"] for i in inputs], end["stop_reason"]), (want, "tool_use"))
 
     def test_thinking_disabled_and_budget_and_errors(self):
         st, _, raw = self.post(

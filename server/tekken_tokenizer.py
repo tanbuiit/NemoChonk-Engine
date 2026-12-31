@@ -520,15 +520,12 @@ class TekkenTokenizer:
 
         reasoning = text(reasoning_ids) if reasoning_ids is not None else None
         tool_calls: list[dict[str, Any]] = []
-        if segs and not any(seg["has_args"] for seg in segs):
-            # legacy JSON format: [TOOL_CALLS][{"name": ..., "arguments": ...}]
-            for seg in segs:
-                _, _, tool_calls = split_reasoning_and_tools("[TOOL_CALLS]" + text(seg["name"]))
-                if tool_calls:
-                    break
         decoder = json.JSONDecoder()
         for ci, seg in enumerate(segs):
             name, args_str = text(seg["name"]), text(seg["args"])
+            if not seg["has_args"] and not tool_calls:
+                # legacy JSON format: [TOOL_CALLS][{"name": ..., "arguments": ...}]
+                tool_calls = split_reasoning_and_tools("[TOOL_CALLS]" + name)[2]
             if not name or not seg["has_args"]:
                 continue
             try:
@@ -705,8 +702,9 @@ def split_reasoning_and_tools(text: str) -> tuple[str | None, str, list[dict[str
                     parsed = [parsed]
                 if isinstance(parsed, list):
                     for ci, call in enumerate(parsed):
-                        if not isinstance(call, dict):
-                            continue
+                        name = call.get("name") if isinstance(call, dict) else None
+                        if not isinstance(name, str) or not name.strip():
+                            continue  # JSON without a name is no call
                         args = call.get("arguments", {})
                         if not isinstance(args, str):
                             args = json.dumps(args)
@@ -715,7 +713,7 @@ def split_reasoning_and_tools(text: str) -> tuple[str | None, str, list[dict[str
                                 "id": call.get("id") or new_call_id(),
                                 "type": "function",
                                 "function": {
-                                    "name": call.get("name", ""),
+                                    "name": name,
                                     "arguments": args,
                                 },
                             }

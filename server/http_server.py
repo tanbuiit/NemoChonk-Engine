@@ -514,31 +514,40 @@ class _ToolCallStreamer:
     Streams:
       [TOOL_CALLS]<name>([CALL_ID]<id>)?[ARGS]<json>([TOOL_CALLS]...)*
     emitting header and argument chunks immediately so clients never hit
-    idle stream timeouts while generating large multi-file tool calls. Falls back
-    to legacy JSON parsing via `split_reasoning_and_tools` if `[ARGS]` never appears.
+    idle stream timeouts while generating large multi-file tool calls. Text
+    without `[ARGS]` is parsed as legacy JSON via `split_reasoning_and_tools` at the next call token or the end.
     If that finds no call either, `finish` returns the text as content.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, one_call: bool = False) -> None:
+        self.max_calls = 1 if one_call else None
         self.active = False
         self.mode = "header"  # "header" | "args"
         self.header_buf = ""
-        self.earlier_headers: list[str] = []
+        self.legacy_buf = ""  # the header without reasoning and call ID
+        self.in_call_id = False
         self.uncalled_text = ""  # the reply after the first call token, in case no call follows
         self.args_pending = ""
         self.index = -1
         self.emitted_any = False
 
+    def _legacy_calls(self) -> list[dict[str, Any]]:
+        """The calls, if the text since the last call token is legacy JSON."""
+        calls = split_reasoning_and_tools("[TOOL_CALLS]" + self.legacy_buf)[2][:self.max_calls]
+        self.emitted_any = bool(calls)
+        self.index = len(calls) - 1
+        return [{"index": ti, **tc} for ti, tc in enumerate(calls)]
+
     def start_call(self) -> list[dict[str, Any]]:
         deltas: list[dict[str, Any]] = []
         if self.active and self.mode == "args":
             deltas.extend(self._flush_args(final=True))
-        if self.index < 0 or self.mode == "args":  # a token that started no call takes no index
-            self.index += 1
+        elif not self.emitted_any:
+            deltas = self._legacy_calls()
         self.active = True
         self.mode = "header"
-        self.earlier_headers.append(self.header_buf)
-        self.header_buf = ""
+        self.header_buf = self.legacy_buf = ""
+        self.in_call_id = False
         self.args_pending = ""
         return deltas
 
@@ -554,6 +563,7 @@ class _ToolCallStreamer:
         deltas: list[dict[str, Any]] = []
         if name:
             self.emitted_any = True
+            self.index += 1
             deltas.append(
                 {
                     "index": self.index,
@@ -600,11 +610,14 @@ class _ToolCallStreamer:
             return []
         return [{"index": self.index, "function": {"arguments": emit}}]
 
-    def feed(self, piece: str) -> list[dict[str, Any]]:
+    def feed(self, piece: str, in_think: bool = False) -> list[dict[str, Any]]:
         if not self.active or not piece:
             return []
         if self.mode == "header":
             self.header_buf += piece
+            self.in_call_id |= piece == "[CALL_ID]"
+            if not in_think and not self.in_call_id:
+                self.legacy_buf += piece
             if piece not in ("[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"):
                 self.uncalled_text += piece
             if "[ARGS]" in self.header_buf:
@@ -623,13 +636,9 @@ class _ToolCallStreamer:
         if self.emitted_any:
             return [], ""
         # Never saw [ARGS]: fall back to legacy JSON tool-call parsing
-        for header in (*self.earlier_headers, self.header_buf):
-            _, _, parsed = split_reasoning_and_tools("[TOOL_CALLS]" + header)
-            if parsed:
-                self.emitted_any = True
-                return [{"index": ti, **tc} for ti, tc in enumerate(parsed)], ""
+        deltas = self._legacy_calls()
         # No call at all: the text after the token is part of the answer
-        return [], self.uncalled_text
+        return deltas, "" if deltas else self.uncalled_text
 
 
 class EngineClient:
@@ -1277,7 +1286,7 @@ def make_handler(
 
                     in_think = open_think
                     dropping = False
-                    tc_streamer = _ToolCallStreamer()
+                    tc_streamer = _ToolCallStreamer(one_call)
                     utf8_pending: list[int] = []
                     sse_buf = bytearray()
                     pending_stop_buf = ""
@@ -1357,7 +1366,7 @@ def make_handler(
                                 utf8_pending.clear()
                                 if leftover and not dropping:
                                     if tc_streamer.active:
-                                        _emit_tc_deltas(tc_streamer.feed(leftover))
+                                        _emit_tc_deltas(tc_streamer.feed(leftover, in_think))
                                     elif in_think:
                                         stream_reasoning_toks += n_left
                                         _append_delta({"reasoning": leftover})
@@ -1386,11 +1395,6 @@ def make_handler(
                                 continue
                             if dropping:
                                 continue
-                            if piece == "[TOOL_CALLS]" and not in_think and one_call and tc_streamer.emitted_any:
-                                # parallel_tool_calls false: the reply keeps its first call. The model still
-                                # finishes the rest, which is dropped, so the engine ends the request as usual
-                                dropping = True
-                                continue
                             if piece == "[TOOL_CALLS]" and not in_think:
                                 if pending_stop_buf:
                                     truncated, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
@@ -1410,6 +1414,9 @@ def make_handler(
                                         break
                                     sse_buf.clear()
                                 _emit_tc_deltas(tc_streamer.start_call())
+                                # parallel_tool_calls false: the reply keeps its first call. The model still
+                                # finishes the rest, which is dropped, so the engine ends the request as usual
+                                dropping = one_call and tc_streamer.emitted_any
                                 if sse_buf:
                                     if not _write_sse(sse_buf):
                                         stream_closed = True
@@ -1417,7 +1424,7 @@ def make_handler(
                                     sse_buf.clear()
                                 continue
                             if tc_streamer.active:
-                                _emit_tc_deltas(tc_streamer.feed(piece))
+                                _emit_tc_deltas(tc_streamer.feed(piece, in_think))
                                 if ev.get("_flush") and sse_buf:
                                     if not _write_sse(sse_buf):
                                         stream_closed = True
@@ -1460,7 +1467,7 @@ def make_handler(
                                 utf8_pending.clear()
                                 if leftover:
                                     if tc_streamer.active:
-                                        _emit_tc_deltas(tc_streamer.feed(leftover))
+                                        _emit_tc_deltas(tc_streamer.feed(leftover, in_think))
                                     elif in_think:
                                         stream_reasoning_toks += n_left
                                         _append_delta({"reasoning": leftover})
@@ -1807,7 +1814,7 @@ def make_handler(
                     block_kind: str | None = None
                     in_think = False
                     dropping = False
-                    tc_streamer = _ToolCallStreamer()
+                    tc_streamer = _ToolCallStreamer(one_call)
                     seen_tool_ids: set[int] = set()
                     utf8_pending: list[int] = []
                     pending_stop_buf = ""
@@ -1935,9 +1942,6 @@ def make_handler(
                                 continue
                             if dropping:
                                 continue
-                            if piece == "[TOOL_CALLS]" and not in_think and one_call and tc_streamer.emitted_any:
-                                dropping = True
-                                continue
                             if piece == "[TOOL_CALLS]" and not in_think:
                                 if pending_stop_buf:
                                     trunc, matched = _find_stop_sequence(pending_stop_buf, stop_seqs)
@@ -1951,9 +1955,10 @@ def make_handler(
                                 if not _emit_tc_deltas(tc_streamer.start_call()):
                                     stream_closed = True
                                     break
+                                dropping = one_call and tc_streamer.emitted_any
                                 continue
                             if tc_streamer.active:
-                                if not _emit_tc_deltas(tc_streamer.feed(piece)):
+                                if not _emit_tc_deltas(tc_streamer.feed(piece, in_think)):
                                     stream_closed = True
                                     break
                                 continue
@@ -1989,7 +1994,7 @@ def make_handler(
                                 utf8_pending.clear()
                                 if leftover:
                                     if tc_streamer.active:
-                                        _emit_tc_deltas(tc_streamer.feed(leftover))
+                                        _emit_tc_deltas(tc_streamer.feed(leftover, in_think))
                                     elif in_think:
                                         _emit_thinking(leftover)
                                     elif stop_seqs:

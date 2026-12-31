@@ -4,10 +4,7 @@
 #include "nc_weight_overlay.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cctype>
-#include <cerrno>
-#include <cstdint>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
@@ -301,7 +298,8 @@ public:
                 std::fprintf(stderr, "[loader] mmap failed for %s\n", fpath.c_str());
                 return false;
             }
-            madvise(base, static_cast<size_t>(st.st_size), MADV_RANDOM);
+            madvise(base, static_cast<size_t>(st.st_size), MADV_SEQUENTIAL);
+            posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
             uint64_t hlen = 0;
             std::memcpy(&hlen, base, sizeof(uint64_t));
             if (8 + hlen > static_cast<uint64_t>(st.st_size)) {
@@ -318,7 +316,6 @@ public:
                 std::fprintf(stderr, "[loader] Failed to parse safetensors header in %s\n", fpath.c_str());
                 return false;
             }
-            evict_range(base, 8 + hlen);
         }
         std::printf("[loader] Indexed %zu tensors across %zu safetensors shards.\n",
                     tensors_.size(), shards_.size());
@@ -386,72 +383,6 @@ public:
     const uint8_t* ptr(const TensorView& tv) const {
         const auto& sh = shards_[tv.shard_idx];
         return static_cast<const uint8_t*>(sh.base) + sh.data_start + tv.data_off;
-    }
-
-    static size_t page_size_bytes() {
-        static const long v = sysconf(_SC_PAGESIZE);
-        return v > 0 ? static_cast<size_t>(v) : size_t{4096};
-    }
-
-    const MappedShard* shard_for_addr(uintptr_t addr) const {
-        for (const auto& sh : shards_) {
-            if (!sh.base) continue;
-            const uintptr_t b = reinterpret_cast<uintptr_t>(sh.base);
-            if (addr >= b && addr < b + sh.length) return &sh;
-        }
-        return nullptr;
-    }
-
-    struct PageRange {
-        uintptr_t start = 0;
-        uintptr_t end   = 0;
-        const MappedShard* shard = nullptr;
-        explicit operator bool() const { return shard != nullptr && end > start; }
-    };
-
-    PageRange resolve_range(const void* p, size_t len) const {
-        if (!p || len == 0) return {};
-        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
-        const MappedShard* sh = shard_for_addr(addr);
-        if (!sh) return {};
-        const uintptr_t ps = page_size_bytes();
-        const uintptr_t mask = ps - 1;
-        const uintptr_t base = reinterpret_cast<uintptr_t>(sh->base);
-        const uintptr_t start = std::max(addr & ~mask, base);
-        const uintptr_t end = std::min((addr + len + mask) & ~mask, base + sh->length);
-        if (end <= start) return {};
-        return {start, end, sh};
-    }
-
-    void populate_range(const void* p, size_t len) const {
-        const PageRange r = resolve_range(p, len);
-        if (!r) return;
-        const size_t bytes = r.end - r.start;
-        void* const addr = reinterpret_cast<void*>(r.start);
-#ifdef MADV_POPULATE_READ
-        if (madvise(addr, bytes, MADV_POPULATE_READ) != 0) {
-            static std::atomic<int> warn_count{0};
-            if (warn_count.fetch_add(1) < 4) {
-                std::fprintf(stderr, "[loader] MADV_POPULATE_READ failed (%zu bytes, errno=%d); using MADV_WILLNEED\n",
-                             bytes, errno);
-            }
-            madvise(addr, bytes, MADV_WILLNEED);
-        }
-#else
-        madvise(addr, bytes, MADV_WILLNEED);
-#endif
-    }
-
-    void evict_range(const void* p, size_t len) const {
-        const PageRange r = resolve_range(p, len);
-        if (!r) return;
-        const size_t bytes = r.end - r.start;
-        madvise(reinterpret_cast<void*>(r.start), bytes, MADV_DONTNEED);
-        if (r.shard->fd >= 0) {
-            const uintptr_t base = reinterpret_cast<uintptr_t>(r.shard->base);
-            posix_fadvise(r.shard->fd, static_cast<off_t>(r.start - base),
-                          static_cast<off_t>(bytes), POSIX_FADV_DONTNEED);
-        }
     }
 
     void evict_pages_now() {
@@ -633,11 +564,7 @@ T* upload_tensor(const SafetensorsArchive& arc, ModelWeights& w, const std::stri
         return nullptr;
     }
     void* dst = alloc_gpu(w, tv->data_size);
-    const uint8_t* src = arc.ptr(*tv);
-    arc.populate_range(src, tv->data_size);
-    NC_CUDA_CHECK(cudaMemcpyAsync(dst, src, tv->data_size, cudaMemcpyHostToDevice, stream));
-    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
-    arc.evict_range(src, tv->data_size);
+    NC_CUDA_CHECK(cudaMemcpyAsync(dst, arc.ptr(*tv), tv->data_size, cudaMemcpyHostToDevice, stream));
     return static_cast<T*>(dst);
 }
 
@@ -657,11 +584,7 @@ T* upload_tensor_slice(const SafetensorsArchive& arc, ModelWeights& w, const std
         return nullptr;
     }
     void* dst = alloc_gpu(w, bytes);
-    const uint8_t* src = arc.ptr(*tv) + byte_off;
-    arc.populate_range(src, bytes);
-    NC_CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream));
-    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
-    arc.evict_range(src, bytes);
+    NC_CUDA_CHECK(cudaMemcpyAsync(dst, arc.ptr(*tv) + byte_off, bytes, cudaMemcpyHostToDevice, stream));
     return static_cast<T*>(dst);
 }
 
@@ -775,11 +698,6 @@ bool load_fitq2_pieces(
         const int nt_nr  = nr / 16;
         const int kt_c0  = c0 / 16;
         const int nt_dst0 = row_off / 16;
-        const size_t st_min = (static_cast<size_t>(kt_c0) * full_nt + static_cast<size_t>(nt_r0)) * W_words;
-        const size_t st_end = (static_cast<size_t>(kt_c0 + k_tiles - 1) * full_nt +
-                               static_cast<size_t>(nt_r0 + nt_nr)) * W_words;
-        const size_t st_span = (st_end - st_min) * sizeof(uint32_t);
-        arc.populate_range(reinterpret_cast<const uint8_t*>(src_st) + st_min * sizeof(uint32_t), st_span);
         const int n_threads = (static_cast<size_t>(nt_nr) * k_tiles >= 4096) ? 8 : 1;
         auto copy_range = [&](int nt_beg, int nt_end) {
             for (int nt = nt_beg; nt < nt_end; ++nt) {
@@ -804,16 +722,12 @@ bool load_fitq2_pieces(
             }
             for (auto& th : ths) th.join();
         }
-        arc.evict_range(reinterpret_cast<const uint8_t*>(src_st) + st_min * sizeof(uint32_t), st_span);
 
         // Pre-multiply s_row by unit
         const float* src_sr = reinterpret_cast<const float*>(arc.ptr(*tv_sr)) + r0;
-        const size_t sr_span = static_cast<size_t>(nr) * sizeof(float);
-        arc.populate_range(src_sr, sr_span);
         for (int r = 0; r < nr; ++r) {
             h_srow[row_off + r] = src_sr[r] * unit;
         }
-        arc.evict_range(src_sr, sr_span);
 
         if (has_out_signs) {
             const TensorView* tv_so = arc.find(pc.weight_name + ".out_signs");
@@ -822,10 +736,7 @@ bool load_fitq2_pieces(
                 return false;
             }
             const uint32_t* src_so = reinterpret_cast<const uint32_t*>(arc.ptr(*tv_so)) + (r0 / 32);
-            const size_t so_span = static_cast<size_t>(nr / 32) * sizeof(uint32_t);
-            arc.populate_range(src_so, so_span);
-            std::memcpy(h_out_signs.data() + (row_off / 32), src_so, so_span);
-            arc.evict_range(src_so, so_span);
+            std::memcpy(h_out_signs.data() + (row_off / 32), src_so, static_cast<size_t>(nr / 32) * sizeof(uint32_t));
         }
 
         row_off += nr;
@@ -844,10 +755,9 @@ bool load_fitq2_pieces(
     }
     const size_t si_bytes = static_cast<size_t>(K / 32) * sizeof(uint32_t);
     out.fitq_sign_in = static_cast<uint32_t*>(alloc_gpu(w, si_bytes));
-    const uint32_t* src_si = reinterpret_cast<const uint32_t*>(arc.ptr(*tv_si)) + (col_start_common / 32);
-    arc.populate_range(src_si, si_bytes);
     NC_CUDA_CHECK(cudaMemcpyAsync(
-        out.fitq_sign_in, src_si,
+        out.fitq_sign_in,
+        reinterpret_cast<const uint32_t*>(arc.ptr(*tv_si)) + (col_start_common / 32),
         si_bytes, cudaMemcpyHostToDevice, stream));
 
     // Upload streams, s_row, and optional out_signs
@@ -879,8 +789,6 @@ bool load_fitq2_pieces(
     } else {
         out.fitq_sign_out = nullptr;
     }
-    NC_CUDA_CHECK(cudaStreamSynchronize(stream));
-    arc.evict_range(reinterpret_cast<const uint32_t*>(arc.ptr(*tv_si)) + (col_start_common / 32), si_bytes);
     return true;
 }
 
@@ -908,7 +816,6 @@ bool load_linear_pieces(
     }
 
     size_t row_off = 0;
-    std::vector<std::pair<const void*, size_t>> src_ranges;
     bool has_ckpt_scales = (target_mode == WeightQuantMode::MXFP8);
     for (const auto& pc : pieces) {
         if (pc.scale_name.empty() || !arc.find(pc.scale_name)) {
@@ -945,15 +852,6 @@ bool load_linear_pieces(
 
         const uint8_t* src = arc.ptr(*tv) +
             (static_cast<size_t>(r0) * full_cols + static_cast<size_t>(c0)) * sizeof(__nv_bfloat16);
-        size_t src_span = 0;
-        if (c0 == 0 && nc == full_cols) {
-            src_span = static_cast<size_t>(nr) * K * sizeof(__nv_bfloat16);
-        } else {
-            src_span = static_cast<size_t>(nr - 1) * full_cols * sizeof(__nv_bfloat16) +
-                       static_cast<size_t>(K) * sizeof(__nv_bfloat16);
-        }
-        arc.populate_range(src, src_span);
-        src_ranges.emplace_back(src, src_span);
         if (c0 == 0 && nc == full_cols) {
             NC_CUDA_CHECK(cudaMemcpyAsync(
                 bf16_dst + row_off * K, src,
@@ -974,15 +872,6 @@ bool load_linear_pieces(
             int local_bk = K / 32;
             const uint8_t* ssrc = arc.ptr(*sv) +
                 (static_cast<size_t>(r0) * full_bk + static_cast<size_t>(c0 / 32)) * sizeof(float);
-            size_t s_span = 0;
-            if (c0 == 0 && local_bk == full_bk) {
-                s_span = static_cast<size_t>(nr) * local_bk * sizeof(float);
-            } else {
-                s_span = static_cast<size_t>(nr - 1) * full_bk * sizeof(float) +
-                         static_cast<size_t>(local_bk) * sizeof(float);
-            }
-            arc.populate_range(ssrc, s_span);
-            src_ranges.emplace_back(ssrc, s_span);
             if (c0 == 0 && local_bk == full_bk) {
                 NC_CUDA_CHECK(cudaMemcpyAsync(
                     staging_qscale + row_off * local_bk, ssrc,
@@ -1007,8 +896,6 @@ bool load_linear_pieces(
     }
 
     if (target_mode == WeightQuantMode::BF16) {
-        NC_CUDA_CHECK(cudaStreamSynchronize(stream));
-        for (const auto& r : src_ranges) arc.evict_range(r.first, r.second);
         return true;
     }
 
@@ -1038,7 +925,6 @@ bool load_linear_pieces(
             bf16_dst, static_cast<uint8_t*>(out.data), out.scale, N, K, stream);
     }
     NC_CUDA_CHECK(cudaStreamSynchronize(stream));
-    for (const auto& r : src_ranges) arc.evict_range(r.first, r.second);
     return true;
 }
 
@@ -1328,7 +1214,6 @@ bool load_moe_layer_fitq2(
         const uint32_t* w2_si;
     };
     std::vector<ExpPtrs> ep_ptrs(E);
-    std::vector<size_t> w1s_sz(E), w1r_sz(E), w1o_sz(E), w2s_sz(E), w2r_sz(E), w2o_sz(E), w2i_sz(E);
     for (int e = 0; e < E; ++e) {
         std::string ep = pfx + ".experts." + std::to_string(e);
         const TensorView* w1s = arc.find(ep + ".gate_up.streams");
@@ -1351,9 +1236,6 @@ bool load_moe_layer_fitq2(
             reinterpret_cast<const uint32_t*>(arc.ptr(*w2o)),
             reinterpret_cast<const uint32_t*>(arc.ptr(*w2i)),
         };
-        w1s_sz[e] = w1s->data_size; w1r_sz[e] = w1r->data_size; w1o_sz[e] = w1o->data_size;
-        w2s_sz[e] = w2s->data_size; w2r_sz[e] = w2r->data_size; w2o_sz[e] = w2o->data_size;
-        w2i_sz[e] = w2i->data_size;
     }
 
     constexpr int SLAB = 64;
@@ -1368,16 +1250,6 @@ bool load_moe_layer_fitq2(
     const int n_threads = 8;
     for (int e0 = 0; e0 < E; e0 += SLAB) {
         int eb = std::min(SLAB, E - e0);
-        for (int e = e0; e < e0 + eb; ++e) {
-            const auto& p = ep_ptrs[e];
-            arc.populate_range(p.w1_st, w1s_sz[e]);
-            arc.populate_range(p.w1_sr, w1r_sz[e]);
-            arc.populate_range(p.w1_so, w1o_sz[e]);
-            arc.populate_range(p.w2_st, w2s_sz[e]);
-            arc.populate_range(p.w2_sr, w2r_sz[e]);
-            arc.populate_range(p.w2_so, w2o_sz[e]);
-            arc.populate_range(p.w2_si, w2i_sz[e]);
-        }
         std::vector<std::thread> workers;
         workers.reserve(n_threads);
         for (int ti = 0; ti < n_threads; ++ti) {
@@ -1427,16 +1299,6 @@ bool load_moe_layer_fitq2(
         NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w2_srow     + static_cast<size_t>(e0) * L,           h_w2_sr.data(), static_cast<size_t>(eb) * L * sizeof(float),              cudaMemcpyHostToDevice));
         NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w2_sign_in  + static_cast<size_t>(e0) * W1_SO_WORDS, h_w2_si.data(), static_cast<size_t>(eb) * W1_SO_WORDS * sizeof(uint32_t), cudaMemcpyHostToDevice));
         NC_CUDA_CHECK(cudaMemcpy(moe.experts.fitq_w2_sign_out + static_cast<size_t>(e0) * W2_SO_WORDS, h_w2_so.data(), static_cast<size_t>(eb) * W2_SO_WORDS * sizeof(uint32_t), cudaMemcpyHostToDevice));
-        for (int e = e0; e < e0 + eb; ++e) {
-            const auto& p = ep_ptrs[e];
-            arc.evict_range(p.w1_st, w1s_sz[e]);
-            arc.evict_range(p.w1_sr, w1r_sz[e]);
-            arc.evict_range(p.w1_so, w1o_sz[e]);
-            arc.evict_range(p.w2_st, w2s_sz[e]);
-            arc.evict_range(p.w2_sr, w2r_sz[e]);
-            arc.evict_range(p.w2_so, w2o_sz[e]);
-            arc.evict_range(p.w2_si, w2i_sz[e]);
-        }
     }
     return true;
 }
@@ -1553,7 +1415,6 @@ bool load_moe_layer(
     }
 
     std::vector<const uint8_t*> w1_ptrs(E), s1_ptrs(E), w2_ptrs(E), s2_ptrs(E);
-    std::vector<size_t> w1_sz(E), s1_sz(E), w2_sz(E), s2_sz(E);
     for (int e = 0; e < E; ++e) {
         std::string ep = pfx + ".experts." + std::to_string(e);
         const TensorView* w1 = arc.find(ep + ".w1.weight");
@@ -1564,10 +1425,10 @@ bool load_moe_layer(
             std::fprintf(stderr, "[loader] Missing expert tensor for %s\n", ep.c_str());
             return false;
         }
-        w1_ptrs[e] = arc.ptr(*w1); w1_sz[e] = w1->data_size;
-        s1_ptrs[e] = arc.ptr(*s1); s1_sz[e] = s1->data_size;
-        w2_ptrs[e] = arc.ptr(*w2); w2_sz[e] = w2->data_size;
-        s2_ptrs[e] = arc.ptr(*s2); s2_sz[e] = s2->data_size;
+        w1_ptrs[e] = arc.ptr(*w1);
+        s1_ptrs[e] = arc.ptr(*s1);
+        w2_ptrs[e] = arc.ptr(*w2);
+        s2_ptrs[e] = arc.ptr(*s2);
     }
 
     constexpr int SLAB = 64; // Keeps transient host buffer <= 256 MiB even for Flash-422B!
@@ -1598,12 +1459,6 @@ bool load_moe_layer(
     const int n_threads = 8;
     for (int e0 = 0; e0 < E; e0 += SLAB) {
         int eb = std::min(SLAB, E - e0);
-        for (int e = e0; e < e0 + eb; ++e) {
-            arc.populate_range(w1_ptrs[e], w1_sz[e]);
-            arc.populate_range(s1_ptrs[e], s1_sz[e]);
-            arc.populate_range(w2_ptrs[e], w2_sz[e]);
-            arc.populate_range(s2_ptrs[e], s2_sz[e]);
-        }
         std::vector<std::thread> workers;
         workers.reserve(n_threads);
         for (int ti = 0; ti < n_threads; ++ti) {
@@ -1722,12 +1577,6 @@ bool load_moe_layer(
         } else {
             NC_CUDA_CHECK(cudaMemcpy(moe.experts.w2_data  + static_cast<size_t>(e0) * W2_BYTES, h_w2.data(), static_cast<size_t>(eb) * W2_BYTES, cudaMemcpyHostToDevice));
             NC_CUDA_CHECK(cudaMemcpy(moe.experts.w2_scale + static_cast<size_t>(e0) * S2_BYTES, h_s2.data(), static_cast<size_t>(eb) * S2_BYTES, cudaMemcpyHostToDevice));
-        }
-        for (int e = e0; e < e0 + eb; ++e) {
-            arc.evict_range(w1_ptrs[e], w1_sz[e]);
-            arc.evict_range(s1_ptrs[e], s1_sz[e]);
-            arc.evict_range(w2_ptrs[e], w2_sz[e]);
-            arc.evict_range(s2_ptrs[e], s2_sz[e]);
         }
     }
     if (moe.experts.w1_sc2_u64 && !w1_sc2_ok.load()) {
@@ -2060,10 +1909,8 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
             int nr = std::min(MAX_STAGING_ROWS, vocab_local - r0);
             int global_r0 = vocab_row0 + r0;
             size_t chunk_bytes = static_cast<size_t>(nr) * D * sizeof(__nv_bfloat16);
-            const uint8_t* chunk_src = src_base + static_cast<size_t>(global_r0) * D * 2;
-            arc.populate_range(chunk_src, chunk_bytes);
             NC_CUDA_CHECK(cudaMemcpyAsync(
-                staging_bf16, chunk_src,
+                staging_bf16, src_base + static_cast<size_t>(global_r0) * D * 2,
                 chunk_bytes, cudaMemcpyHostToDevice, stream));
             if (rt.lm_head_quant == WeightQuantMode::BF16) {
                 NC_CUDA_CHECK(cudaMemcpyAsync(
@@ -2097,7 +1944,6 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
                     nr, D, stream);
             }
             NC_CUDA_CHECK(cudaStreamSynchronize(stream));
-            arc.evict_range(chunk_src, chunk_bytes);
         }
         if (rt.lm_head_quant == WeightQuantMode::MXFP8) {
             launch_certify_mxfp8_rebase(w.lm_head, stream);
@@ -2236,25 +2082,18 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
             const TensorView* kc = arc.find(mpfx + ".attention.k_conv1d.weight");
             const TensorView* vc = arc.find(mpfx + ".attention.v_conv1d.weight");
             if (!qc || !kc || !vc) { cleanup_staging(); return false; }
-            const uint8_t* q_src = arc.ptr(*qc) + static_cast<size_t>(rank) * gdp_q_loc * 4 * sizeof(__nv_bfloat16);
-            const uint8_t* k_src = arc.ptr(*kc) + static_cast<size_t>(rank) * gdp_k_loc * 4 * sizeof(__nv_bfloat16);
-            const uint8_t* v_src = arc.ptr(*vc) + static_cast<size_t>(rank) * gdp_v_loc * 4 * sizeof(__nv_bfloat16);
-            const size_t q_bytes = static_cast<size_t>(gdp_q_loc) * 4 * sizeof(__nv_bfloat16);
-            const size_t k_bytes = static_cast<size_t>(gdp_k_loc) * 4 * sizeof(__nv_bfloat16);
-            const size_t v_bytes = static_cast<size_t>(gdp_v_loc) * 4 * sizeof(__nv_bfloat16);
-            arc.populate_range(q_src, q_bytes);
-            arc.populate_range(k_src, k_bytes);
-            arc.populate_range(v_src, v_bytes);
             NC_CUDA_CHECK(cudaMemcpyAsync(
-                blk.gdp.conv_weight, q_src, q_bytes, cudaMemcpyHostToDevice, stream));
+                blk.gdp.conv_weight,
+                arc.ptr(*qc) + static_cast<size_t>(rank) * gdp_q_loc * 4 * sizeof(__nv_bfloat16),
+                static_cast<size_t>(gdp_q_loc) * 4 * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
             NC_CUDA_CHECK(cudaMemcpyAsync(
-                blk.gdp.conv_weight + static_cast<size_t>(gdp_q_loc) * 4, k_src, k_bytes, cudaMemcpyHostToDevice, stream));
+                blk.gdp.conv_weight + static_cast<size_t>(gdp_q_loc) * 4,
+                arc.ptr(*kc) + static_cast<size_t>(rank) * gdp_k_loc * 4 * sizeof(__nv_bfloat16),
+                static_cast<size_t>(gdp_k_loc) * 4 * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
             NC_CUDA_CHECK(cudaMemcpyAsync(
-                blk.gdp.conv_weight + static_cast<size_t>(gdp_q_loc + gdp_k_loc) * 4, v_src, v_bytes, cudaMemcpyHostToDevice, stream));
-            NC_CUDA_CHECK(cudaStreamSynchronize(stream));
-            arc.evict_range(q_src, q_bytes);
-            arc.evict_range(k_src, k_bytes);
-            arc.evict_range(v_src, v_bytes);
+                blk.gdp.conv_weight + static_cast<size_t>(gdp_q_loc + gdp_k_loc) * 4,
+                arc.ptr(*vc) + static_cast<size_t>(rank) * gdp_v_loc * 4 * sizeof(__nv_bfloat16),
+                static_cast<size_t>(gdp_v_loc) * 4 * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
 
             blk.gdp.A_log   = upload_tensor_slice<__nv_bfloat16>(arc, w, mpfx + ".attention.decay.A_log",
                                                                  static_cast<size_t>(rank) * gdp_h_loc, gdp_h_loc, stream);
@@ -2333,9 +2172,7 @@ bool load_nemochonk_weights(const RuntimeConfig& rt, ModelWeights& w, cudaStream
         }
         const size_t evict_stride = is_fitq2 ? 4 : 8;
         if ((bi + 1) % evict_stride == 0 || bi + 1 == w.block_specs.size()) {
-            // Safety net: per-tensor eviction already bounds page cache, and every
-            // future tensor range is re-populated with MADV_POPULATE_READ immediately
-            // before use, so whole-shard eviction no longer triggers the slow path.
+            // Periodically drop OS page cache on DGX Spark unified memory so loading never OOMs!
             if (rt.evict_page_cache) {
                 arc.evict_pages_now();
             }

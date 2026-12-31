@@ -17003,14 +17003,14 @@ void test_dsa_split_owner_parity(cudaStream_t stream, bool run_bench) {
         stream, ROWS, nullptr, H);
     launch_dsa_indexer_score_topk_lanes_dev(
         d_q, d_w, d_sb, 2, MAX_R, 0, true, d_sc0, d_tk0, TOPK,
-        stream, ROWS, nullptr, H, d_plan, 0);
+        stream, ROWS, nullptr, H, nullptr, d_plan, 0);
     NC_CUDA_CHECK(cudaStreamSynchronize(stream));
     DsaLaneSplitPlan plan0{};
     NC_CUDA_CHECK(cudaMemcpy(&plan0, d_plan, sizeof(plan0), cudaMemcpyDeviceToHost));
 
     launch_dsa_indexer_score_topk_lanes_dev(
         d_q, d_w, d_sb, 2, MAX_R, 0, true, d_sc1, d_tk1, TOPK,
-        stream, ROWS, nullptr, H, d_plan, 1);
+        stream, ROWS, nullptr, H, nullptr, d_plan, 1);
     NC_CUDA_CHECK(cudaStreamSynchronize(stream));
     DsaLaneSplitPlan plan1{};
     NC_CUDA_CHECK(cudaMemcpy(&plan1, d_plan, sizeof(plan1), cudaMemcpyDeviceToHost));
@@ -17072,7 +17072,7 @@ void test_dsa_split_owner_parity(cudaStream_t stream, bool run_bench) {
         stream, ROWS, nullptr, H);
     launch_dsa_indexer_score_topk_lanes_dev(
         d_q, d_w, d_sb, 2, MAX_R, 0, true, d_sc0, d_tk0, TOPK,
-        stream, ROWS, nullptr, H, d_plan, 0);
+        stream, ROWS, nullptr, H, nullptr, d_plan, 0);
     NC_CUDA_CHECK(cudaStreamSynchronize(stream));
     DsaLaneSplitPlan short_plan{};
     NC_CUDA_CHECK(cudaMemcpy(&short_plan, d_plan, sizeof(short_plan), cudaMemcpyDeviceToHost));
@@ -17105,7 +17105,7 @@ void test_dsa_split_owner_parity(cudaStream_t stream, bool run_bench) {
                 launch_dsa_indexer_score_topk_lanes_dev(
                     d_q, d_w, d_sb, 2, MAX_R, 0, true, scores, topk, TOPK,
                     stream, ROWS, nullptr, H,
-                    split ? d_plan : nullptr, split ? rank : -1);
+                    nullptr, split ? d_plan : nullptr, split ? rank : -1);
             }
             NC_CUDA_CHECK(cudaEventRecord(end, stream));
             NC_CUDA_CHECK(cudaEventSynchronize(end));

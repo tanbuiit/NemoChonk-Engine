@@ -839,6 +839,9 @@ def _generate(
     think_open, think_close = think_ids
     req = dict(req, think_ids=[think_open, think_close], thinking_budget=max(0, int(budget)), in_think=int(in_think))
     reasoning = 0
+    if gone is not None and gone():
+        yield {"gone": True}
+        return
     asked = time.monotonic()
     events = client.stream_tokens(req, keepalive_s=5.0)
     try:
@@ -846,6 +849,7 @@ def _generate(
             if gone is not None and (ev.get("keepalive") or time.monotonic() - asked >= 1.0):
                 asked = time.monotonic()
                 if gone():
+                    events.close()
                     yield {"gone": True}
                     return
             if ev.get("keepalive"):
@@ -916,6 +920,17 @@ def make_handler(
             try:
                 readable, _, _ = select.select([self.connection], [], [], 0)
                 return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            except OSError:
+                return True
+
+        def _chat_client_gone(self) -> bool:
+            # The authenticated loopback proxy owns this hop and never
+            # write-half-closes it while expecting a response.
+            if (self.client_address[0] == "127.0.0.1"
+                    and self.headers.get("X-Nemo-Proxy-No-Half-Close") == "1"):
+                return self._client_gone()
+            try:
+                return bool(self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
             except OSError:
                 return True
 
@@ -1345,7 +1360,10 @@ def make_handler(
                     finished = False
                     saw_eos = False
                     seen_ids: list[int] = []
-                    for ev in _generate(client, req, think_ids, budget, in_think=open_think):
+                    for ev in _generate(client, req, think_ids, budget, gone=self._chat_client_gone, in_think=open_think):
+                        if ev.get("gone"):
+                            self.close_connection = True
+                            return
                         if ev.get("keepalive"):
                             if sse_buf:
                                 if not _write_sse(sse_buf):
@@ -1530,7 +1548,7 @@ def make_handler(
                 gen_ids: list[int] = []
                 stats: dict[str, Any] = {}
                 saw_eos = False
-                for ev in _generate(client, req, think_ids, budget, gone=self._client_gone, in_think=open_think):
+                for ev in _generate(client, req, think_ids, budget, gone=self._chat_client_gone, in_think=open_think):
                     if "token" in ev:
                         tok = int(ev["token"])
                         if tok == no_call:
@@ -1543,6 +1561,7 @@ def make_handler(
                     elif ev.get("done"):
                         stats = ev
                     elif ev.get("gone"):
+                        self.close_connection = True
                         return  # the client left; closing the engine's socket ended its request
                 if not stats and not forced:  # a forced call without the engine's confirmation is answered 502 below
                     self._send_json(500, {"error": {"message": "the engine closed the request before it finished",

@@ -81,6 +81,17 @@ struct EngineMetricsSnapshot {
     uint64_t decode_rows_total       = 0;
     uint64_t decode_gpu_us_total     = 0;
     uint64_t decode_step_us_total    = 0;
+    // Cancellation telemetry: distinguishes a missing HUP (no dead peer), a
+    // slow scheduler boundary (rule sees a dead waiter but has not polled yet)
+    // and a dead waiter reaching admission (rejected at the admission point).
+    uint64_t scheduler_boundaries    = 0;
+    int64_t  last_boundary_age_ms    = -1;
+    uint64_t max_boundary_gap_ms     = 0;
+    uint64_t pending_prune_runs      = 0;
+    uint64_t pending_prune_removed   = 0;
+    uint64_t active_cancel_removed   = 0;
+    uint64_t admission_rechecks      = 0;
+    uint64_t admission_rejected      = 0;
 };
 
 struct SpecLane {
@@ -100,8 +111,56 @@ struct ConcurrentRequest {
     SamplingParams params;
     std::function<bool(int)> on_token;
     std::function<void(const GenerationStats&)> on_done;
+    // Optional nonblocking disconnect poll. on_cancel is invoked by the
+    // scheduler after releasing queue_mu_, never from the pruning helper.
+    std::function<bool()> is_cancelled;
+    std::function<void()> on_cancel;
     int cache_before_suffix = 0;  // Transient assistant prefix, still part of prompt_ids.
 };
+
+inline bool concurrent_request_is_cancelled(const ConcurrentRequest& req) {
+    return req.is_cancelled && req.is_cancelled();
+}
+
+// Remove disconnected requests before any slot/KV admission work. Live FIFO
+// order is preserved; moved-out callbacks are deferred to the caller so it can
+// invoke them after releasing the queue mutex.
+inline size_t prune_cancelled_requests(
+    std::deque<ConcurrentRequest>& queue,
+    std::vector<ConcurrentRequest>& cancelled) {
+    size_t removed = 0;
+    for (auto it = queue.begin(); it != queue.end();) {
+        if (concurrent_request_is_cancelled(*it)) {
+            cancelled.push_back(std::move(*it));
+            it = queue.erase(it);
+            ++removed;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
+}
+
+// Pop the next live request for admission. Canceled entries found at the
+// front are removed even if their disconnect landed after the boundary prune,
+// so a dead waiter can never be admitted or counted as prompt work. Canceled
+// requests are moved out for callbacks deferred by the caller.
+inline bool pop_next_live_request(
+    std::deque<ConcurrentRequest>& queue,
+    ConcurrentRequest& out,
+    std::vector<ConcurrentRequest>& cancelled) {
+    while (!queue.empty()) {
+        if (concurrent_request_is_cancelled(queue.front())) {
+            cancelled.push_back(std::move(queue.front()));
+            queue.pop_front();
+            continue;
+        }
+        out = std::move(queue.front());
+        queue.pop_front();
+        return true;
+    }
+    return false;
+}
 
 class NemoChonkEngine {
 public:
@@ -516,6 +575,14 @@ private:
     std::atomic<uint64_t> decode_rows_total_{0};
     std::atomic<uint64_t> decode_gpu_us_total_{0};
     std::atomic<uint64_t> decode_step_us_total_{0};
+    std::atomic<uint64_t> scheduler_boundaries_{0};
+    std::atomic<int64_t>  last_boundary_steady_ns_{0};
+    std::atomic<uint64_t> max_boundary_gap_ms_{0};
+    std::atomic<uint64_t> pending_prune_runs_{0};
+    std::atomic<uint64_t> pending_prune_removed_{0};
+    std::atomic<uint64_t> active_cancel_removed_{0};
+    std::atomic<uint64_t> admission_rechecks_{0};
+    std::atomic<uint64_t> admission_rejected_{0};
 
     cudaStream_t main_stream_ = nullptr;
     cudaStream_t moe_stream_  = nullptr;

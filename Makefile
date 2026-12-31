@@ -63,7 +63,10 @@ ENGINE_OBJ  := $(BUILD_DIR)/engine.o
 MAIN_OBJ    := $(BUILD_DIR)/main.o
 TEST_OBJ    := $(BUILD_DIR)/test_kernels.o
 
-HOST_TESTS  := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay $(BUILD_DIR)/test_line_reader $(BUILD_DIR)/test_upload_cursor $(BUILD_DIR)/test_time_accounting $(BUILD_DIR)/test_json_constraint
+HOST_TESTS_GENERIC := $(BUILD_DIR)/test_tool_choice $(BUILD_DIR)/test_prefill_chunk $(BUILD_DIR)/test_copy_draft $(BUILD_DIR)/test_think_budget $(BUILD_DIR)/test_fitq2_knobs $(BUILD_DIR)/test_weight_overlay
+HOST_TESTS_GENERIC += $(BUILD_DIR)/test_line_reader $(BUILD_DIR)/test_upload_cursor $(BUILD_DIR)/test_time_accounting $(BUILD_DIR)/test_json_constraint
+HOST_TESTS_GENERIC += $(BUILD_DIR)/test_cancel_queue $(BUILD_DIR)/test_cancel_boundary
+HOST_TESTS := $(HOST_TESTS_GENERIC) $(BUILD_DIR)/test_async_ipc_cancel
 PY_TESTS    := tests/test_build_pca_head_fq6.py tests/test_metrics_accounting.py
 
 ALL_BINS := $(BUILD_DIR)/nemochonk_engine $(BUILD_DIR)/test_kernels $(SHM_SO)
@@ -106,7 +109,10 @@ $(BUILD_DIR)/nemochonk_engine: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ
 $(BUILD_DIR)/test_kernels: $(KERNEL_OBJS) $(LOADER_OBJ) $(TP_OBJ) $(RDMA_OBJ) $(SHM_OBJ) $(ENGINE_OBJ) $(TEST_OBJ)
 	$(NVCC) $(GENCODE) $^ -o $@ $(LDFLAGS)
 
-$(HOST_TESTS): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/test_async_ipc_cancel: tests/test_async_ipc_cancel.cpp src/main.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -O0 -ffunction-sections -fdata-sections -MT $@ -MF $@.d $< -Wl,--gc-sections -o $@
+
+$(HOST_TESTS_GENERIC): $(BUILD_DIR)/%: tests/%.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -MT $@ -MF $@.d $< -o $@
 
 test-host: $(HOST_TESTS)

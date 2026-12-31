@@ -12957,6 +12957,19 @@ EngineMetricsSnapshot NemoChonkEngine::metrics_snapshot() const {
     m.decode_rows_total       = decode_rows_total_.load(std::memory_order_relaxed);
     m.decode_gpu_us_total     = decode_gpu_us_total_.load(std::memory_order_relaxed);
     m.decode_step_us_total    = decode_step_us_total_.load(std::memory_order_relaxed);
+    m.scheduler_boundaries    = scheduler_boundaries_.load(std::memory_order_relaxed);
+    m.max_boundary_gap_ms     = max_boundary_gap_ms_.load(std::memory_order_relaxed);
+    const int64_t last_boundary_ns = last_boundary_steady_ns_.load(std::memory_order_relaxed);
+    if (last_boundary_ns > 0) {
+        const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        m.last_boundary_age_ms = std::max<int64_t>(0, (now_ns - last_boundary_ns) / 1000000);
+    }
+    m.pending_prune_runs      = pending_prune_runs_.load(std::memory_order_relaxed);
+    m.pending_prune_removed   = pending_prune_removed_.load(std::memory_order_relaxed);
+    m.active_cancel_removed   = active_cancel_removed_.load(std::memory_order_relaxed);
+    m.admission_rechecks      = admission_rechecks_.load(std::memory_order_relaxed);
+    m.admission_rejected      = admission_rejected_.load(std::memory_order_relaxed);
     return m;
 }
 
@@ -13089,6 +13102,10 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             return !req.on_token || req.on_token(tok);
         }
 
+        bool cancelled() const {
+            return concurrent_request_is_cancelled(req);
+        }
+
         bool is_stop(int tok) const {
             // The opening marker is also the stop token for a second call.
             if (req.tool_header.active()) return false;
@@ -13173,24 +13190,30 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         }
     };
 
-    auto finish_session = [&](int s) {
+    auto finish_session = [&](int s, bool cancelled = false) {
         if (!active[s]) return;
         auto& sess = *active[s];
         auto& st   = slots_[s];
 
+        // Cancellation is only acted on at scheduler boundaries. Drain any
+        // outstanding work before releasing vision/KV/slot state, and never
+        // publish a partial canceled generation as a completion checkpoint.
+        if (cancelled) NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+        bool slot_reset = false;
         if (pf_cursor.active && pf_cursor.slot_id == s) {
-            NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+            if (!cancelled) NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
             pf_cursor = {};
             reset_slot_state(s);
+            slot_reset = true;
         }
         if (vis_cursor.active && vis_cursor.slot_id == s) {
-            NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
+            if (!cancelled) NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
             vis_cursor = {};
         }
         release_session_vision_bufs(s, sess);
 
         // Save end-of-generation hybrid checkpoint so multi-turn/completion continuations get ~99.9% cache hit!
-        if (sess.prefill_done && sess.d_mtp_hidden &&
+        if (!cancelled && sess.prefill_done && sess.d_mtp_hidden &&
             static_cast<int>(sess.committed_tokens.size()) == st.cur_pos &&
             st.cur_pos > sess.stats.prompt_tokens)
         {
@@ -13209,20 +13232,23 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                                    prefill_numeric_mode_tag_);
             }
             NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
-        } else if (paged_kv_enabled_) {
+        } else if (paged_kv_enabled_ && !cancelled) {
             NC_CUDA_CHECK(cudaStreamSynchronize(main_stream_));
         }
         if (paged_kv_enabled_) {
             unpin_prefix_for_slot(s);
             kv_pool_.release_slot(s);
         }
+        if (cancelled && !slot_reset) reset_slot_state(s);
         st.last_used_seq = lru_clock++;
 
         if (sess.prefill_done && sess.stats.decode_ms == 0.0) {
             auto td1 = std::chrono::steady_clock::now();
             sess.stats.decode_ms = std::chrono::duration<double, std::milli>(td1 - sess.t_decode_start).count();
         }
-        if (sess.req.on_done) {
+        if (cancelled) {
+            if (sess.req.on_cancel) sess.req.on_cancel();
+        } else if (sess.req.on_done) {
             sess.req.on_done(sess.stats);
         }
         active[s].reset();
@@ -13233,6 +13259,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
     };
 
     int prefill_rr = 0;
+    bool boundary_was_busy = false;
 
     auto mark_overhead = [&](std::chrono::steady_clock::time_point t) {
         add_us(gpu_overhead_us_total_, elapsed_us(t_chain, t));
@@ -13252,9 +13279,49 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
 
     while (!stop_flag.load(std::memory_order_relaxed)) {
         mark_overhead(std::chrono::steady_clock::now());
+        // Execution-boundary telemetry: every pass through this loop is a
+        // cancellation polling boundary. last_boundary_age_ms in health shows
+        // whether a queued disconnect is waiting for a slow boundary rather
+        // than for a HUP that never arrived. The gap is only sampled across
+        // busy boundaries; idle queue_cv_ waits are not service latency.
+        {
+            const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const int64_t prev_ns = last_boundary_steady_ns_.exchange(now_ns, std::memory_order_relaxed);
+            if (prev_ns > 0 && boundary_was_busy) {
+                const uint64_t gap_ms = static_cast<uint64_t>(std::max<int64_t>(0, (now_ns - prev_ns) / 1000000));
+                uint64_t cur = max_boundary_gap_ms_.load(std::memory_order_relaxed);
+                while (gap_ms > cur &&
+                       !max_boundary_gap_ms_.compare_exchange_weak(cur, gap_ms, std::memory_order_relaxed)) {}
+            }
+            scheduler_boundaries_.fetch_add(1, std::memory_order_relaxed);
+            boundary_was_busy = pending_requests_.load(std::memory_order_relaxed) > 0;
+            for (int s = 0; s < num_slots; ++s) {
+                if (active[s]) { boundary_was_busy = true; break; }
+            }
+        }
+        for (int s = 0; s < num_slots; ++s) {
+            if (active[s] && active[s]->cancelled()) {
+                active_cancel_removed_.fetch_add(1, std::memory_order_relaxed);
+                finish_session(s, true);
+            }
+        }
+
+
         // 1. Admit pending requests into free slots with Mistral Hybrid Prefix Affinity!
         {
             std::unique_lock<std::mutex> lk(queue_mu_);
+            std::vector<ConcurrentRequest> cancelled_reqs;
+            const size_t pruned_at_boundary = prune_cancelled_requests(pending_queue_, cancelled_reqs);
+            pending_prune_runs_.fetch_add(1, std::memory_order_relaxed);
+            pending_prune_removed_.fetch_add(pruned_at_boundary, std::memory_order_relaxed);
+            pending_requests_.store(static_cast<int>(pending_queue_.size()), std::memory_order_relaxed);
+            lk.unlock();
+            for (auto& req : cancelled_reqs) {
+                if (req.on_cancel) req.on_cancel();
+            }
+            lk.lock();
+
             int n_active = 0;
             for (int s = 0; s < num_slots; ++s) if (active[s]) n_active++;
 
@@ -13316,7 +13383,24 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
             }
 
+            std::vector<ConcurrentRequest> late_cancelled;
             while (!pending_queue_.empty()) {
+                // Re-check cancellation at the admission point. A disconnect
+                // that lands after this boundary's queue prune must never be
+                // admitted or billed prompt tokens. Canceled entries are moved
+                // out and their callbacks run after the queue mutex is released.
+                admission_rechecks_.fetch_add(1, std::memory_order_relaxed);
+                const size_t scan_before = late_cancelled.size();
+                while (!pending_queue_.empty() && concurrent_request_is_cancelled(pending_queue_.front())) {
+                    late_cancelled.push_back(std::move(pending_queue_.front()));
+                    pending_queue_.pop_front();
+                    pending_requests_.store(static_cast<int>(pending_queue_.size()), std::memory_order_relaxed);
+                }
+                if (late_cancelled.size() > scan_before) {
+                    admission_rejected_.fetch_add(late_cancelled.size() - scan_before, std::memory_order_relaxed);
+                    pending_prune_removed_.fetch_add(late_cancelled.size() - scan_before, std::memory_order_relaxed);
+                }
+                if (pending_queue_.empty()) break;
                 // Check if any free slot exists
                 int any_free = -1;
                 for (int s = 0; s < num_slots; ++s) {
@@ -13406,6 +13490,8 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     }
                 }
 
+                // Never reuse the prefix match for a different queued request.
+                if (concurrent_request_is_cancelled(pending_queue_.front())) continue;
                 ConcurrentRequest req = std::move(pending_queue_.front());
                 pending_queue_.pop_front();
                 pending_requests_.store(static_cast<int>(pending_queue_.size()), std::memory_order_relaxed);
@@ -13636,6 +13722,12 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 }
                 active[chosen_slot] = std::move(sess);
             }
+            if (!late_cancelled.empty()) {
+                lk.unlock();
+                for (auto& req2 : late_cancelled) if (req2.on_cancel) req2.on_cancel();
+                late_cancelled.clear();
+                lk.lock();
+            }
         }
 
         int cnt_active = 0;
@@ -13649,6 +13741,19 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         active_sessions_.store(cnt_active, std::memory_order_relaxed);
         update_kv_gauge();
         if (cnt_active == 0) continue;
+
+        // Bounded cancellation boundary: when another request is waiting or an
+        // active request carries a disconnect callback, slice prefill through
+        // the existing resumable PrefillCursor instead of one monolithic
+        // macro-chunk, so the top-of-loop cancellation poll runs within roughly
+        // one cursor slice (~19.5-38 ms) rather than a multi-second 8192-token
+        // prefill chunk. Math/kernels and numeric mode tag are unchanged.
+        const bool queue_has_waiters = pending_requests_.load(std::memory_order_relaxed) > 0;
+        bool any_active_cancellable_session = false;
+        for (int s = 0; s < num_slots; ++s) {
+            if (active[s] && active[s]->req.is_cancelled) { any_active_cancellable_session = true; break; }
+        }
+        const bool bounded_cancel_service = queue_has_waiters || any_active_cancellable_session;
 
         // 2. Step A: Round 9 W1B Resumable VisionCursor + PrefillCursor + Packed Short Prefill!
         static const bool env_prefill_cursor = []() {
@@ -14085,7 +14190,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                 generation_tokens_total_.fetch_add(1, std::memory_order_relaxed);
                 bool keep_going = sess.emit(sess.cur_tok);
                 if (!keep_going || sess.is_stop(sess.cur_tok) || sess.stats.generated_tokens >= sess.req.params.max_tokens) {
-                    finish_session(pf_slot);
+                    finish_session(pf_slot, sess.cancelled());
                 }
             }
         };
@@ -14097,7 +14202,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         if (!ran_adm_quantum && pf_cursor.active && can_run_adm) {
             auto& sess = *active[pf_cursor.slot_id];
             const int n_blocks = static_cast<int>(weights_.blocks.size());
-            const bool drain_cursor = (cnt_decoding == 0) || !env_prefill_cursor;
+            const bool drain_cursor = (cnt_decoding == 0 && !bounded_cancel_service) || !env_prefill_cursor;
             double v2_pred_ms = 0.0;
             int v2_cls_cnt[3] = {0, 0, 0};
             const int slice_b0 = pf_cursor.next_block;
@@ -14394,7 +14499,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
                     generation_tokens_total_.fetch_add(1, std::memory_order_relaxed);
                     bool keep_going = sess.emit(sess.cur_tok);
                     if (!keep_going || sess.is_stop(sess.cur_tok) || sess.stats.generated_tokens >= sess.req.params.max_tokens) {
-                        finish_session(s);
+                        finish_session(s, sess.cancelled());
                     }
                 }
             }
@@ -14431,7 +14536,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
         if (pf_slot >= 0) {
             auto& sess = *active[pf_slot];
             int prompt_len = static_cast<int>(sess.req.prompt_ids.size());
-            const bool use_cursor_now = (cnt_decoding > 0) && env_prefill_cursor;
+            const bool use_cursor_now = (cnt_decoding > 0 || bounded_cancel_service) && env_prefill_cursor;
             const NanoTuneParams& nt_pf = get_nano_tune(false);
             const int eff_max_batch = (nt_pf.prefill_max_chunk > 0)
                 ? std::min(nt_pf.prefill_max_chunk, weights_.rt.max_batch_tokens)
@@ -17416,7 +17521,7 @@ void NemoChonkEngine::run_concurrent_scheduler(std::atomic<bool>& stop_flag) {
             }
             if (lane_stopped[b]) {
                 slots_[s].mtp_hidden_synced = false;
-                finish_session(s);
+                finish_session(s, sess.cancelled());
             }
         }
         auto t_prof_end = std::chrono::steady_clock::now();
